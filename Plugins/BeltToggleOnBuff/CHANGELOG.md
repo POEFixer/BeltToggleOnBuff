@@ -1,0 +1,12 @@
+# Changelog
+
+## 1.0.0
+
+- First POEFixer release of Belt Toggle On Buff, with your settings from the original plugin imported automatically.
+- Clicks land on the belt slot in windowed mode too, and an inventory that was already open is no longer closed by the swap.
+- The belt is checked after the swap and clicked back on if it stayed on the cursor; otherwise you get a clear warning.
+- The swap stops at once if the game loses focus, the POEFixer menu opens or you press Esc, and never sends input to another window.
+- The stolen-modifier trigger fires once per new buff instead of every few seconds, and clearing a Walker name no longer matches every monster.
+- Inventory key and test key can be changed; the belt position is picked with a 3-second countdown.
+- Much lighter on the game: monsters are scanned only at the chosen interval and their modifiers are read once.
+- New settings layout with tooltips, a test button and short on-screen messages.
