@@ -15,7 +15,7 @@
 POEFIXER_PLUGIN_INFO(
     "BeltToggleOnBuff",
     "Belt Toggle On Buff",
-    "1.0.0",
+    "1.0.1",
     "1k4ru5g3, POEFixer",
     "Re-equips your belt automatically (open inventory, two clicks, close) when a Walker monster dies near you or a new stolen-modifier buff appears.")
 

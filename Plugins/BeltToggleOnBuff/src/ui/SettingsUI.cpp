@@ -73,6 +73,9 @@ void BeltTogglePlugin::DrawSettings() {
     DrawSectionSafety();
     DrawSectionTest();
     DrawSectionDiagnostics();
+    ImGui::Spacing();
+    PluginUi::Hint("Originally created by 1k4ru5g3. Maintained by POEFixer.");
+    ImGui::Spacing();
 }
 
 void BeltTogglePlugin::DrawSectionTrigger() {
@@ -331,8 +334,7 @@ void BeltTogglePlugin::DrawSectionTest() {
 }
 
 void BeltTogglePlugin::DrawSectionDiagnostics() {
-    Ui::BeginCard("##cardDiag");
-    if (Ux::CollapsibleHeading(ICON_FA_BUG, "Diagnostics", "diag")) {
+    if (Ui::BeginDiagnostics("Swap step, the last belt and Walker seen, the settings file and a dump of your buffs.")) {
         static const char* kStepNames[] = { "Idle", "Checking the inventory", "Opening the inventory", "Opening the inventory",
                                             "Waiting for the inventory", "Finding the belt slot", "Moving to the belt",
                                             "Taking the belt off", "Taking the belt off", "Waiting", "Putting the belt on",
@@ -360,8 +362,8 @@ void BeltTogglePlugin::DrawSectionDiagnostics() {
         Ux::Indent(col);
         if (Ui::SubtleButton(ICON_FA_FILE_LINES " Write my buffs to the log###dump")) DumpPlayerBuffs();
         Ui::Tip("Writes every buff on your character to the POEFixer log, marking the\nstolen-modifier ones. Useful to check the buff base name.");
+        Ui::EndDiagnostics();
     }
-    Ui::EndCard();
     ImGui::Spacing();
 }
 
