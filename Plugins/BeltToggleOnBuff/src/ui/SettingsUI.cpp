@@ -1,6 +1,6 @@
 // Belt Toggle On Buff — the plugin's tab in the host's Plugins window.
 // Cards: Automatic toggle, Walker detection, Belt slot, Safety and timing,
-// Test, and a collapsed Diagnostics card.
+// Test, and a collapsed Diagnostics card. Every text is a key of lang/en.json.
 #include "../BeltTogglePlugin.h"
 
 #include "../../../../POEFixer/imgui/IconsFontAwesome6.h"
@@ -9,7 +9,7 @@
 #include <shellapi.h>
 
 #include <cmath>
-#include <cstdio>
+#include <string>
 
 namespace BeltToggle {
 namespace {
@@ -18,7 +18,7 @@ using namespace std::chrono_literals;
 namespace Ui = PluginUi;
 namespace Ux = UiExtra;
 
-constexpr const char* kTriggerItems[] = { "Walker monster dies", "Stolen-modifier buff" };
+constexpr const char* kTriggerItems[] = { I18n::Key("trigger_walker_dies"), I18n::Key("trigger_stolen_buff") };
 
 void OpenFolder(const std::filesystem::path& dir) {
     std::error_code ec;
@@ -31,6 +31,21 @@ bool IsModifierVk(int vk) {
            vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN;
 }
 
+// "<icon> <text>###<id>": a button whose id does not change with its text.
+std::string IconLabel(const char* icon, const char* text, const char* id) {
+    return std::string(icon) + " " + text + "###" + id;
+}
+
+// A Walker name field. While the stored text is the shipped English default it is shown in the
+// program language (display only: matching uses the stored text and the modifiers' game ids),
+// and typing that shown text back stores the English default again.
+bool WalkerNameField(const char* id, std::string& value, const std::string& englishDefault, const char* shownDefault) {
+    std::string shown = value == englishDefault ? std::string(shownDefault) : value;
+    if (!Ux::InputStringMax(id, shownDefault, shown, kMaxKeywordLen)) return false;
+    value = shown == shownDefault ? englishDefault : shown;
+    return true;
+}
+
 } // namespace
 
 // ---- key fields ----------------------------------------------------------------
@@ -41,7 +56,7 @@ bool BeltTogglePlugin::KeyField(const char* id, int& vk, const char* tip) {
     // The sequence presses this key through the keyboard: a mouse button or a
     // lone Ctrl / Shift / Alt cannot open the inventory or start the test.
     if (captured < 0x08 || IsModifierVk(captured)) {
-        m_status = "Choose a keyboard key (not a mouse button, Ctrl, Shift or Alt).";
+        m_status = LocText{ I18n::Key("status_choose_keyboard_key") };
         m_statusWarning = true;
         m_statusAt = Clock::now();
         return false;
@@ -63,9 +78,8 @@ void BeltTogglePlugin::DrawSettings() {
         m_beltStatus = ReadBelt(true);
     }
 
-    if (!m_saveError.empty()) Ux::ColoredWrapped(Ui::Colors().Warning, m_saveError.c_str());
-    if (m_loadOrigin == LoadOrigin::Legacy)
-        Ui::Hint("Your settings from the original Belt Toggle On Buff were imported into config/settings.json.");
+    if (m_saveError) Ux::ColoredWrapped(Ui::Colors().Warning, I18n::Tr(m_saveError));
+    if (m_loadOrigin == LoadOrigin::Legacy) Ui::Hint(I18n::Tr("notice_settings_imported"));
 
     DrawSectionTrigger();
     DrawSectionWalkers();
@@ -80,59 +94,56 @@ void BeltTogglePlugin::DrawSettings() {
 
 void BeltTogglePlugin::DrawSectionTrigger() {
     Ui::BeginCard("##cardTrigger");
-    Ui::Heading(ICON_FA_BOLT, "Automatic toggle");
-    Ui::Hint("Takes your belt off and puts it back on: opens the inventory, clicks the belt slot twice and closes "
-             "the inventory again. Runs only while the game window is in front and the POEFixer menu is closed.");
-    const Ui::LabelColumn col{ "Automatic toggle", "Trigger", "Buff base name", "Status" };
+    const char* autoToggle = I18n::Tr("trigger_auto");
+    const char* trigger = I18n::Tr("trigger_mode");
+    const char* buffBase = I18n::Tr("trigger_buff_base");
+    const char* status = I18n::Tr("trigger_status");
+    Ui::Heading(ICON_FA_BOLT, autoToggle);
+    Ui::Hint(I18n::Tr("trigger_hint"));
+    const Ui::LabelColumn col{ autoToggle, trigger, buffBase, status };
 
-    col.RowNoWidth("Automatic toggle");
+    col.RowNoWidth(autoToggle);
     if (ImGui::Checkbox("##auto", &m_settings.autoTrigger)) {
         m_pending = false;
         m_walkers.Clear();
         m_stolenBuff.Reset();
         MarkDirty();
     }
-    Ui::Tip("Off: the belt is only toggled by the test key or the Test button.");
+    Ui::Tip(I18n::Tr("trigger_auto_tip"));
 
     ImGui::BeginDisabled(!m_settings.autoTrigger);
-    col.Row("Trigger");
-    if (Ui::Combo("##trigger", m_settings.triggerMode, kTriggerItems, 2)) {
+    col.Row(trigger);
+    const char* triggerItems[] = { I18n::Tr(kTriggerItems[0]), I18n::Tr(kTriggerItems[1]) };
+    if (Ui::Combo("##trigger", m_settings.triggerMode, triggerItems, 2)) {
         m_pending = false;
         m_walkers.Clear();
         m_stolenBuff.Reset();
         MarkDirty();
     }
-    Ui::Tip("Walker monster: a rare or unique monster with the Shroud Walker or\n"
-            "Shade Walker modifier dies near you (configure below).\n"
-            "Stolen-modifier buff: a new buff named like stolen_mods_buff_3 appears\n"
-            "on your character.");
+    Ui::Tip(I18n::Tr("trigger_mode_tip"));
 
     const bool buffMode = static_cast<TriggerMode>(m_settings.triggerMode) == TriggerMode::StolenBuff;
     ImGui::BeginDisabled(!buffMode);
-    col.Row("Buff base name");
+    col.Row(buffBase);
     if (Ux::InputStringMax("##buffBase", "stolen_mods_buff", m_settings.stolenBuffBase, kMaxKeywordLen)) {
         m_stolenBuff.Reset();
         MarkDirty();
     }
-    Ui::Tip("The buff's internal name without its trailing _number. A buff counts\n"
-            "when it is this name, an underscore and digits only.\n"
-            "Diagnostics -> Write my buffs to the log shows the exact names.");
+    Ui::Tip(I18n::Tr("trigger_buff_base_tip"));
     ImGui::EndDisabled();
     ImGui::EndDisabled();
 
-    col.RowNoWidth("Status");
+    col.RowNoWidth(status);
     if (!m_settings.autoTrigger) {
-        Ui::Hint("Automatic toggle is off.");
+        Ui::Hint(I18n::Tr("trigger_status_off"));
     } else if (!ctx()->Game.IsInGame()) {
-        Ui::Hint("Waiting until you are in an area.");
+        Ui::Hint(I18n::Tr("trigger_status_not_in_area"));
     } else if (m_pending) {
-        Ux::ColoredWrapped(Ui::Colors().Warning, "Triggered: waiting for the cooldown or for the game window.");
+        Ux::ColoredWrapped(Ui::Colors().Warning, I18n::Tr("trigger_status_pending"));
     } else if (buffMode) {
-        Ui::Hint("Watching your buffs.");
+        Ui::Hint(I18n::Tr("trigger_status_buffs"));
     } else {
-        char line[96];
-        std::snprintf(line, sizeof(line), "Watching: %zu Walker(s) tracked nearby.", m_walkers.Count());
-        Ui::Hint(line);
+        Ui::Hint(I18n::TrF("trigger_status_walkers", { { "count", Num("%zu", m_walkers.Count()) } }).c_str());
     }
     Ui::EndCard();
     ImGui::Spacing();
@@ -140,45 +151,58 @@ void BeltTogglePlugin::DrawSectionTrigger() {
 
 void BeltTogglePlugin::DrawSectionWalkers() {
     Ui::BeginCard("##cardWalkers");
-    Ui::Heading(ICON_FA_SKULL, "Walker detection");
+    Ui::Heading(ICON_FA_SKULL, I18n::Tr("walkers_heading"));
     const bool active = m_settings.autoTrigger && static_cast<TriggerMode>(m_settings.triggerMode) == TriggerMode::WalkerDeath;
     ImGui::BeginDisabled(!active);
-    const Ui::LabelColumn col{ "Rare and unique only", "Read monster modifiers", "Read monster buffs", "Vanished Walkers",
-                               "Scan every", "Scan distance", "Walker name 1", "Walker name 2" };
+    const char* rare = I18n::Tr("walkers_rare_only");
+    const char* mods = I18n::Tr("walkers_read_mods");
+    const char* buffs = I18n::Tr("walkers_read_buffs");
+    const char* vanished = I18n::Tr("walkers_vanished");
+    const char* scanEvery = I18n::Tr("walkers_scan_every");
+    const char* scanDistance = I18n::Tr("walkers_scan_distance");
+    const char* name1 = I18n::Tr("walkers_name_1");
+    const char* name2 = I18n::Tr("walkers_name_2");
+    const Ui::LabelColumn col{ rare, mods, buffs, vanished, scanEvery, scanDistance, name1, name2 };
 
-    col.RowNoWidth("Rare and unique only");
+    col.RowNoWidth(rare);
     if (ImGui::Checkbox("##rare", &m_settings.onlyRareOrUnique)) { m_markerMemo.clear(); MarkDirty(); }
-    Ui::Tip("Ignore normal and magic monsters. Walker modifiers come on rare and\nunique monsters, so this saves work.");
+    Ui::Tip(I18n::Tr("walkers_rare_only_tip"));
 
-    col.RowNoWidth("Read monster modifiers");
+    col.RowNoWidth(mods);
     if (ImGui::Checkbox("##mods", &m_settings.checkMonsterMods)) { m_markerMemo.clear(); MarkDirty(); }
-    Ui::Tip("Recognise Walkers by their modifiers (recommended). Each monster's\nmodifiers are read once.");
+    Ui::Tip(I18n::Tr("walkers_read_mods_tip"));
 
-    col.RowNoWidth("Read monster buffs");
+    col.RowNoWidth(buffs);
     if (ImGui::Checkbox("##mbuffs", &m_settings.checkMonsterBuffs)) { m_markerMemo.clear(); MarkDirty(); }
-    Ui::Tip("Also look for the Walker names in monster buffs. Costs more on every\nscan; only turn it on if modifiers do not find them.");
+    Ui::Tip(I18n::Tr("walkers_read_buffs_tip"));
 
-    col.RowNoWidth("Vanished Walkers");
-    if (ImGui::Checkbox("Count as killed###vanish", &m_settings.vanishCountsAsKill)) MarkDirty();
-    Ui::Tip("A tracked Walker that disappears while alive counts as killed.\n"
-            "Can fire when a monster despawns without dying; keep it off unless\n"
-            "kills are missed.");
+    col.RowNoWidth(vanished);
+    if (ImGui::Checkbox(I18n::TrId("walkers_count_as_killed"), &m_settings.vanishCountsAsKill)) MarkDirty();
+    Ui::Tip(I18n::Tr("walkers_vanished_tip"));
 
-    col.Row("Scan every");
-    if (ImGui::SliderInt("##scan", &m_settings.scanIntervalMs, kMinScanMs, kMaxScanMs, "%d ms", ImGuiSliderFlags_AlwaysClamp))
+    col.Row(scanEvery);
+    if (ImGui::SliderInt("##scan", &m_settings.scanIntervalMs, kMinScanMs, kMaxScanMs,
+                         UnitFormat(I18n::Tr("unit_ms"), "%d").c_str(), ImGuiSliderFlags_AlwaysClamp))
         MarkDirty();
-    Ui::Tip("How often monsters are checked. 200 ms reacts quickly; raise it if the\noverlay feels slow in big packs.");
+    Ui::Tip(I18n::Tr("walkers_scan_every_tip"));
 
-    col.Row("Scan distance");
+    col.Row(scanDistance);
     if (ImGui::SliderFloat("##dist", &m_settings.maxScanDistance, kMinDistance, kMaxDistance, "%.0f", ImGuiSliderFlags_AlwaysClamp))
         MarkDirty();
-    Ui::Tip("How far from you a Walker is noticed, in world units. A Walker that is\nalready tracked is followed at any distance.");
+    Ui::Tip(I18n::Tr("walkers_scan_distance_tip"));
 
-    col.Row("Walker name 1");
-    if (Ux::InputStringMax("##kwA", "Shroud Walker", m_settings.keywordA, kMaxKeywordLen)) { ApplyKeywords(); MarkDirty(); }
-    Ui::Tip("Text found in the modifier's name or id (any case). An empty field is\nignored. The game ids of both Walker modifiers are always recognised.");
-    col.Row("Walker name 2");
-    if (Ux::InputStringMax("##kwB", "Shade Walker", m_settings.keywordB, kMaxKeywordLen)) { ApplyKeywords(); MarkDirty(); }
+    const Settings defaults;
+    col.Row(name1);
+    if (WalkerNameField("##kwA", m_settings.keywordA, defaults.keywordA, I18n::Tr("walkers_default_name_1"))) {
+        ApplyKeywords();
+        MarkDirty();
+    }
+    Ui::Tip(I18n::Tr("walkers_name_tip"));
+    col.Row(name2);
+    if (WalkerNameField("##kwB", m_settings.keywordB, defaults.keywordB, I18n::Tr("walkers_default_name_2"))) {
+        ApplyKeywords();
+        MarkDirty();
+    }
     ImGui::EndDisabled();
     Ui::EndCard();
     ImGui::Spacing();
@@ -186,50 +210,50 @@ void BeltTogglePlugin::DrawSectionWalkers() {
 
 void BeltTogglePlugin::DrawSectionBelt() {
     Ui::BeginCard("##cardBelt");
-    Ui::Heading(ICON_FA_HAND_POINTER, "Belt slot");
-    const Ui::LabelColumn col{ "Find automatically", "Detection", "Manual position", "Inventory key" };
+    Ui::Heading(ICON_FA_HAND_POINTER, I18n::Tr("belt_heading"));
+    const char* findAuto = I18n::Tr("belt_find_auto");
+    const char* detection = I18n::Tr("belt_detection");
+    const char* manual = I18n::Tr("belt_manual_position");
+    const char* inventoryKey = I18n::Tr("belt_inventory_key");
+    const Ui::LabelColumn col{ findAuto, detection, manual, inventoryKey };
 
-    col.RowNoWidth("Find automatically");
+    col.RowNoWidth(findAuto);
     if (ImGui::Checkbox("##autoBelt", &m_settings.autoBeltDetection)) MarkDirty();
-    Ui::Tip("Find the belt slot on screen from the open inventory (recommended).\n"
-            "It also checks that the belt is back on afterwards and leaves an\n"
-            "inventory that was already open as it was.\n"
-            "Off: always click the manual position.");
+    Ui::Tip(I18n::Tr("belt_find_auto_tip"));
 
-    col.RowNoWidth("Detection");
+    col.RowNoWidth(detection);
     if (!m_beltStatus.known) {
-        Ui::Hint(ctx()->Game.IsInGame() ? "No belt slot information from the game yet." : "Not in an area.");
+        Ui::Hint(ctx()->Game.IsInGame() ? I18n::Tr("belt_status_no_information") : I18n::Tr("belt_status_not_in_area"));
     } else if (!m_beltStatus.visible) {
-        Ui::Hint("Open your inventory to let the plugin see the belt slot.");
+        Ui::Hint(I18n::Tr("belt_status_open_inventory"));
     } else if (!m_beltStatus.equipped) {
-        Ux::ColoredWrapped(Ui::Colors().Warning, "The belt slot is empty.");
+        Ux::ColoredWrapped(Ui::Colors().Warning, I18n::Tr("belt_status_empty"));
     } else {
-        const std::string found = m_beltStatus.item.empty() ? "Belt found." : "Belt found: " + m_beltStatus.item;
+        const std::string found = m_beltStatus.item.empty()
+                                      ? std::string(I18n::Tr("belt_status_found"))
+                                      : I18n::TrF("belt_status_found_item", { { "item", m_beltStatus.item } });
         Ux::ColoredWrapped(Ui::Colors().Success, found.c_str());
     }
 
-    col.RowNoWidth("Manual position");
+    col.RowNoWidth(manual);
     if (m_settings.haveManualPoint)
         ImGui::Text("%d, %d", m_settings.manualX, m_settings.manualY);
     else
-        ImGui::TextDisabled("not set");
-    const char* pickLabel = m_capturing ? "Hover the belt slot...###pickPos" : ICON_FA_CROSSHAIRS " Pick (3 s)###pickPos";
-    Ux::SameLineOrWrap(col, Ui::ButtonWidth(pickLabel));
+        ImGui::TextDisabled("%s", I18n::Tr("belt_not_set"));
+    const std::string pickLabel = m_capturing ? std::string(I18n::Tr("belt_pick_hover")) + "###pickPos"
+                                              : IconLabel(ICON_FA_CROSSHAIRS, I18n::Tr("belt_pick"), "pickPos");
+    Ux::SameLineOrWrap(col, Ui::ButtonWidth(pickLabel.c_str()));
     ImGui::BeginDisabled(m_capturing);
-    if (Ui::SubtleButton(pickLabel)) {
+    if (Ui::SubtleButton(pickLabel.c_str())) {
         m_capturing = true;
         m_captureAt = Clock::now() + 3s;
     }
     ImGui::EndDisabled();
-    Ui::Tip("Click, then within 3 seconds move the mouse over your belt slot (open\n"
-            "the inventory first). The position is saved relative to the game window.\n"
-            "Used when automatic detection is off, or when the game gives no\n"
-            "belt slot information. Never clicked while the game reports the\n"
-            "inventory closed.");
-    const char* clearLabel = ICON_FA_ERASER " Clear###clearPos";
-    Ux::SameLineOrWrap(col, Ui::ButtonWidth(clearLabel));
+    Ui::Tip(I18n::Tr("belt_pick_tip"));
+    const std::string clearLabel = IconLabel(ICON_FA_ERASER, I18n::Tr("belt_clear"), "clearPos");
+    Ux::SameLineOrWrap(col, Ui::ButtonWidth(clearLabel.c_str()));
     ImGui::BeginDisabled(!m_settings.haveManualPoint);
-    if (Ui::SubtleButton(clearLabel)) {
+    if (Ui::SubtleButton(clearLabel.c_str())) {
         m_settings.haveManualPoint = false;
         m_settings.manualX = m_settings.manualY = 0;
         m_settings.manualIsScreen = false;
@@ -237,36 +261,36 @@ void BeltTogglePlugin::DrawSectionBelt() {
     }
     ImGui::EndDisabled();
 
-    col.RowNoWidth("Inventory key");
-    KeyField("##invKey", m_settings.inventoryKey,
-             "The key that opens your inventory in the game (I unless you changed it).\n"
-             "Click, then press the key; Esc cancels.");
+    col.RowNoWidth(inventoryKey);
+    KeyField("##invKey", m_settings.inventoryKey, I18n::Tr("belt_inventory_key_tip"));
     Ui::EndCard();
     ImGui::Spacing();
 }
 
 void BeltTogglePlugin::DrawSectionSafety() {
     Ui::BeginCard("##cardSafety");
-    Ui::Heading(ICON_FA_SHIELD_HALVED, "Safety and timing");
-    const Ui::LabelColumn col{ "Not in town or hideout", "Block my input", "Step delay", "Cooldown" };
+    Ui::Heading(ICON_FA_SHIELD_HALVED, I18n::Tr("safety_heading"));
+    const char* town = I18n::Tr("safety_not_in_town");
+    const char* block = I18n::Tr("safety_block_input");
+    const char* delay = I18n::Tr("safety_step_delay");
+    const char* cooldown = I18n::Tr("safety_cooldown");
+    const Ui::LabelColumn col{ town, block, delay, cooldown };
 
-    col.RowNoWidth("Not in town or hideout");
+    col.RowNoWidth(town);
     if (ImGui::Checkbox("##town", &m_settings.blockTownHideout)) MarkDirty();
-    Ui::Tip("Never toggle the belt in a town or hideout.");
+    Ui::Tip(I18n::Tr("safety_not_in_town_tip"));
 
-    col.RowNoWidth("Block my input");
+    col.RowNoWidth(block);
     if (ImGui::Checkbox("##block", &m_settings.blockHumanInput)) MarkDirty();
-    Ui::Tip("While the sequence runs (well under a second with default timing) your\n"
-            "own mouse and keyboard are ignored so a stray click cannot interfere.\n"
-            "Esc always works and cancels the sequence.");
+    Ui::Tip(I18n::Tr("safety_block_input_tip"));
 
-    col.Row("Step delay");
-    if (ImGui::SliderInt("##delay", &m_settings.delayMs, kMinDelayMs, kMaxDelayMs, "%d ms", ImGuiSliderFlags_AlwaysClamp))
+    col.Row(delay);
+    if (ImGui::SliderInt("##delay", &m_settings.delayMs, kMinDelayMs, kMaxDelayMs,
+                         UnitFormat(I18n::Tr("unit_ms"), "%d").c_str(), ImGuiSliderFlags_AlwaysClamp))
         MarkDirty();
-    Ui::Tip("Pause after opening the inventory, before each click and before closing.\n"
-            "Raise it if the clicks happen before the game reacts (high ping).");
+    Ui::Tip(I18n::Tr("safety_step_delay_tip"));
 
-    col.Row("Cooldown");
+    col.Row(cooldown);
     int cooldownTenths = (m_settings.cooldownMs + 50) / 100;
     if (ImGui::SliderInt("##cooldown", &cooldownTenths, kMinCooldownMs / 100, kMaxCooldownMs / 100, "", ImGuiSliderFlags_AlwaysClamp)) {
         m_settings.cooldownMs = cooldownTenths * 100;
@@ -274,94 +298,111 @@ void BeltTogglePlugin::DrawSectionSafety() {
     }
     // Draw the value as seconds over the slider (the format string cannot divide).
     {
-        char v[32];
-        std::snprintf(v, sizeof(v), "%.1f s", static_cast<float>(m_settings.cooldownMs) / 1000.0f);
+        const std::string v =
+            I18n::TrF("unit_seconds", { { "value", Num("%.1f", static_cast<float>(m_settings.cooldownMs) / 1000.0f) } });
         const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
-        const ImVec2 ts = ImGui::CalcTextSize(v);
+        const ImVec2 ts = ImGui::CalcTextSize(v.c_str());
         ImGui::GetWindowDrawList()->AddText(ImVec2(std::floor((mn.x + mx.x - ts.x) * 0.5f), std::floor((mn.y + mx.y - ts.y) * 0.5f)),
-                                            ImGui::GetColorU32(ImGuiCol_Text), v);
+                                            ImGui::GetColorU32(ImGuiCol_Text), v.c_str());
     }
-    Ui::Tip("Shortest time between two automatic toggles. A trigger during the\ncooldown waits for it (up to 10 seconds).");
+    Ui::Tip(I18n::Tr("safety_cooldown_tip"));
     Ui::EndCard();
     ImGui::Spacing();
 }
 
 void BeltTogglePlugin::DrawSectionTest() {
     Ui::BeginCard("##cardTest");
-    Ui::Heading(ICON_FA_CIRCLE_PLAY, "Test");
-    const Ui::LabelColumn col{ "Test key", "Key", "Run once", "On-screen messages" };
+    Ui::Heading(ICON_FA_CIRCLE_PLAY, I18n::Tr("test_heading"));
+    const char* testKey = I18n::Tr("test_key_enabled");
+    const char* key = I18n::Tr("test_key");
+    const char* runOnce = I18n::Tr("test_run_once");
+    const char* onScreen = I18n::Tr("test_on_screen");
+    const Ui::LabelColumn col{ testKey, key, runOnce, onScreen };
 
-    col.RowNoWidth("Test key");
+    col.RowNoWidth(testKey);
     if (ImGui::Checkbox("##testKeyOn", &m_settings.testHotkeyEnabled)) MarkDirty();
-    Ui::Tip("Pressing the key in game toggles the belt once (same safety rules).");
+    Ui::Tip(I18n::Tr("test_key_enabled_tip"));
 
     ImGui::BeginDisabled(!m_settings.testHotkeyEnabled);
-    col.RowNoWidth("Key");
-    KeyField("##testKey", m_settings.testHotkey,
-             "Pressed in game with the menu closed, it toggles the belt once.\n"
-             "Click, then press the key; Esc cancels.");
+    col.RowNoWidth(key);
+    KeyField("##testKey", m_settings.testHotkey, I18n::Tr("test_key_tip"));
     ImGui::EndDisabled();
     if (m_settings.testHotkeyEnabled && m_settings.testHotkey == m_settings.inventoryKey)
-        Ux::ColoredWrapped(Ui::Colors().Warning, "The test key is the inventory key; choose another one.");
+        Ux::ColoredWrapped(Ui::Colors().Warning, I18n::Tr("test_key_is_inventory_key"));
 
-    col.RowNoWidth("Run once");
+    col.RowNoWidth(runOnce);
     const bool running = m_step != Step::Idle;
     ImGui::BeginDisabled(running || m_testPending);
-    if (ImGui::Button(m_testPending ? "Starting in 3 s...###runTest" : ICON_FA_CIRCLE_PLAY " Run test in 3 s###runTest")) {
+    const std::string runLabel = m_testPending ? std::string(I18n::Tr("test_starting")) + "###runTest"
+                                               : IconLabel(ICON_FA_CIRCLE_PLAY, I18n::Tr("test_run"), "runTest");
+    if (ImGui::Button(runLabel.c_str())) {
         m_testPending = true;
         m_testAt = Clock::now() + 3s;
     }
     ImGui::EndDisabled();
-    Ui::Tip("Starts one toggle 3 seconds from now. Close the POEFixer menu and\nclick into the game before it starts.");
-    const char* stopLabel = ICON_FA_STOP " Stop###stop";
-    Ux::SameLineOrWrap(col, Ui::ButtonWidth(stopLabel));
+    Ui::Tip(I18n::Tr("test_run_tip"));
+    const std::string stopLabel = IconLabel(ICON_FA_STOP, I18n::Tr("test_stop"), "stop");
+    Ux::SameLineOrWrap(col, Ui::ButtonWidth(stopLabel.c_str()));
     ImGui::BeginDisabled(!running && !m_testPending);
-    if (Ui::SubtleButton(stopLabel)) {
+    if (Ui::SubtleButton(stopLabel.c_str())) {
         m_testPending = false;
-        if (running) Stop("Stopped from the settings.", false);
+        if (running) Stop(LocText{ I18n::Key("status_stopped_from_settings") }, false);
     }
     ImGui::EndDisabled();
 
-    col.RowNoWidth("On-screen messages");
+    col.RowNoWidth(onScreen);
     if (ImGui::Checkbox("##onScreen", &m_settings.showOnScreen)) MarkDirty();
-    Ui::Tip("A small note at the top of the screen while the belt is being swapped,\nduring the 3-second countdowns and for a moment after.");
+    Ui::Tip(I18n::Tr("test_on_screen_tip"));
 
     Ux::Indent(col);
-    if (m_statusWarning) Ux::ColoredWrapped(Ui::Colors().Warning, m_status.c_str());
-    else Ui::Hint(m_status.c_str());
+    const std::string statusText = Render(m_status);
+    if (m_statusWarning) Ux::ColoredWrapped(Ui::Colors().Warning, statusText.c_str());
+    else Ui::Hint(statusText.c_str());
     Ui::EndCard();
     ImGui::Spacing();
 }
 
 void BeltTogglePlugin::DrawSectionDiagnostics() {
-    if (Ui::BeginDiagnostics("Swap step, the last belt and Walker seen, the settings file and a dump of your buffs.")) {
-        static const char* kStepNames[] = { "Idle", "Checking the inventory", "Opening the inventory", "Opening the inventory",
-                                            "Waiting for the inventory", "Finding the belt slot", "Moving to the belt",
-                                            "Taking the belt off", "Taking the belt off", "Waiting", "Putting the belt on",
-                                            "Putting the belt on", "Checking the belt", "Closing the inventory",
-                                            "Closing the inventory", "Finishing" };
-        const Ui::LabelColumn col{ "State", "Last belt", "Last Walker", "Tracked Walkers", "Settings file" };
+    if (Ui::BeginDiagnostics(I18n::Tr("diag_tip"))) {
+        static constexpr const char* kStepNames[] = {
+            I18n::Key("step_idle"), I18n::Key("step_checking_inventory"), I18n::Key("step_opening_inventory"),
+            I18n::Key("step_opening_inventory"), I18n::Key("step_waiting_inventory"), I18n::Key("step_finding_slot"),
+            I18n::Key("step_moving_to_belt"), I18n::Key("step_taking_off"), I18n::Key("step_taking_off"),
+            I18n::Key("step_waiting"), I18n::Key("step_putting_on"), I18n::Key("step_putting_on"),
+            I18n::Key("step_checking_belt"), I18n::Key("step_closing_inventory"), I18n::Key("step_closing_inventory"),
+            I18n::Key("step_finishing") };
         static_assert(sizeof(kStepNames) / sizeof(kStepNames[0]) == static_cast<size_t>(Step::WaitClose) + 1);
-        col.RowNoWidth("State");
-        ImGui::TextUnformatted(kStepNames[static_cast<int>(m_step)]);
-        col.RowNoWidth("Last belt");
+        const char* state = I18n::Tr("diag_state");
+        const char* lastBelt = I18n::Tr("diag_last_belt");
+        const char* lastWalker = I18n::Tr("diag_last_walker");
+        const char* tracked = I18n::Tr("diag_tracked_walkers");
+        const char* settingsFile = I18n::Tr("diag_settings_file");
+        const Ui::LabelColumn col{ state, lastBelt, lastWalker, tracked, settingsFile };
+        col.RowNoWidth(state);
+        ImGui::TextUnformatted(I18n::Tr(kStepNames[static_cast<int>(m_step)]));
+        col.RowNoWidth(lastBelt);
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextUnformatted(m_lastBelt.c_str());
+        ImGui::TextUnformatted(Render(m_lastBelt).c_str());
         ImGui::PopTextWrapPos();
-        col.RowNoWidth("Last Walker");
+        col.RowNoWidth(lastWalker);
+        const std::string walker = m_lastWalker.Empty() ? std::string(I18n::Tr("diag_none_seen")) : Render(m_lastWalker);
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextUnformatted(m_lastWalker.empty() ? "none seen yet" : m_lastWalker.c_str());
+        ImGui::TextUnformatted(walker.c_str());
         ImGui::PopTextWrapPos();
-        col.RowNoWidth("Tracked Walkers");
-        ImGui::Text("%zu%s", m_walkers.Count(), m_pending ? " (trigger waiting)" : "");
-        col.RowNoWidth("Settings file");
+        col.RowNoWidth(tracked);
+        ImGui::Text("%zu", m_walkers.Count());
+        if (m_pending) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted(I18n::Tr("diag_trigger_waiting"));
+        }
+        col.RowNoWidth(settingsFile);
         ImGui::TextDisabled("config/settings.json");
-        const char* openLabel = ICON_FA_FOLDER_OPEN " Open folder###openCfg";
-        Ux::SameLineOrWrap(col, Ui::ButtonWidth(openLabel));
-        if (Ui::SubtleButton(openLabel)) OpenFolder(DirectoryPath() / L"config");
+        const std::string openLabel = IconLabel(ICON_FA_FOLDER_OPEN, I18n::Tr("diag_open_folder"), "openCfg");
+        Ux::SameLineOrWrap(col, Ui::ButtonWidth(openLabel.c_str()));
+        if (Ui::SubtleButton(openLabel.c_str())) OpenFolder(DirectoryPath() / L"config");
         Ux::Indent(col);
-        if (Ui::SubtleButton(ICON_FA_FILE_LINES " Write my buffs to the log###dump")) DumpPlayerBuffs();
-        Ui::Tip("Writes every buff on your character to the POEFixer log, marking the\nstolen-modifier ones. Useful to check the buff base name.");
+        if (Ui::SubtleButton(IconLabel(ICON_FA_FILE_LINES, I18n::Tr("diag_dump_buffs"), "dump").c_str())) DumpPlayerBuffs();
+        Ui::Tip(I18n::Tr("diag_dump_buffs_tip"));
         Ui::EndDiagnostics();
     }
     ImGui::Spacing();

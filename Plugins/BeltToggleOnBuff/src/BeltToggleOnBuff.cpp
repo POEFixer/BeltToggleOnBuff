@@ -1,7 +1,10 @@
 // Belt Toggle On Buff — lifecycle, detection and the belt sequence.
 // Originally created by 1k4ru5g3 (github.com/1k4ru5g3/BeltToggleOnBuff);
 // maintained by POEFixer.
-#include "BeltTogglePlugin.h"
+#include "BeltTogglePlugin.h"   // PluginSDK.h
+// Texts follow the program language (PluginI18n.h): lang/<code>.json next to the DLL, English
+// compiled in through lang_en.generated.h (python tools/plugin_i18n/gen.py Plugins/BeltToggleOnBuff).
+#include "lang_en.generated.h"   // once per DLL, after PluginSDK.h
 
 #include "../../../POEFixer/imgui/IconsFontAwesome6.h"
 #include "../../../POEFixer/imgui/imgui_internal.h"
@@ -15,7 +18,7 @@
 POEFIXER_PLUGIN_INFO(
     "BeltToggleOnBuff",
     "Belt Toggle On Buff",
-    "1.0.3",
+    "1.0.4",
     "1k4ru5g3, POEFixer",
     "Re-equips your belt automatically (open inventory, two clicks, close) when a Walker monster dies near you or a new stolen-modifier buff appears.")
 
@@ -28,10 +31,6 @@ constexpr auto kSaveDelay = 1000ms;
 // A settings file that was locked at load is read again this often, this many times.
 constexpr auto kLoadRetryEvery = 2s;
 constexpr int kLoadRetries = 15;
-constexpr const char* kUnreadableNotice =
-    "config/settings.json exists but could not be read (another program may be using it). The defaults are "
-    "in use (automatic trigger off) and the file is left alone; it is read again in a moment. Changing a "
-    "setting here replaces it (a copy is kept as settings.json.unreadable).";
 constexpr int kHoldMs = 35;                // key / button held between down and up
 constexpr int kCheckOpenTimeoutMs = 300;   // waiting for the first belt scan
 constexpr int kScanTimeoutMs = 600;        // waiting for a scan after a step
@@ -48,6 +47,37 @@ bool ContainsNoCase(const std::string& hay, const char* needle) {
 
 int Elapsed(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point now) {
     return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count());
+}
+
+// The English text of a key: the log stays English whatever the program language.
+const char* English(const char* key) {
+    for (const PluginSDK::I18n::Entry& e : kPluginLangEn)
+        if (std::strcmp(e.key, key) == 0) return e.text;
+    return key;
+}
+
+// A Walker's marker as WalkerMarker() writes it for the tracker and the log ("modifier <name>",
+// "buff <name>"), shown in the program language.
+constexpr const char* kMarkerModifier = "modifier ";
+constexpr const char* kMarkerBuff = "buff ";
+
+LocText MarkerText(const std::string& marker) {
+    const size_t mod = std::strlen(kMarkerModifier), buff = std::strlen(kMarkerBuff);
+    if (marker.compare(0, mod, kMarkerModifier) == 0)
+        return LocText{ I18n::Key("walker_marker_modifier"), { { "name", marker.substr(mod) } } };
+    if (marker.compare(0, buff, kMarkerBuff) == 0)
+        return LocText{ I18n::Key("walker_marker_buff"), { { "name", marker.substr(buff) } } };
+    return LocText{ I18n::Key("walker_marker_other"), { { "name", marker } } };
+}
+
+// "A Walker died (...)." with the marker in the program language.
+LocText WalkerDiedText(const std::string& marker) {
+    const size_t mod = std::strlen(kMarkerModifier), buff = std::strlen(kMarkerBuff);
+    if (marker.compare(0, mod, kMarkerModifier) == 0)
+        return LocText{ I18n::Key("status_walker_died_modifier"), { { "name", marker.substr(mod) } } };
+    if (marker.compare(0, buff, kMarkerBuff) == 0)
+        return LocText{ I18n::Key("status_walker_died_buff"), { { "name", marker.substr(buff) } } };
+    return LocText{ I18n::Key("status_walker_died") };
 }
 
 } // namespace
@@ -87,7 +117,7 @@ void BeltTogglePlugin::OnEnable(bool /*isGameAttached*/) {
     m_capturing = m_testPending = false;
     m_beltInventoryId = 0;
     m_beltLookupAt = {};
-    m_status = "Enabled.";
+    m_status = LocText{ I18n::Key("status_enabled") };
     m_statusWarning = false;
     m_dirty = false;
     m_loadRetriesLeft = kLoadRetries;
@@ -99,10 +129,10 @@ void BeltTogglePlugin::AdoptLoaded(LoadOrigin origin, Settings&& loaded) {
     m_settings = std::move(loaded);
     m_loadOrigin = origin;
     ApplyKeywords();
-    m_saveError.clear();
+    m_saveError = nullptr;
     if (origin == LoadOrigin::Unreadable) {
         m_loadBlocked = true;
-        m_saveError = kUnreadableNotice;
+        m_saveError = I18n::Key("notice_settings_unreadable");
         ctx()->Log.Warn("[BeltToggle] config/settings.json exists but could not be read; it is not overwritten "
                         "and is read again shortly");
         return;
@@ -137,7 +167,7 @@ void BeltTogglePlugin::RetryBlockedLoad() {
 }
 
 void BeltTogglePlugin::OnDisable() {
-    if (m_step != Step::Idle) Stop("Plugin disabled.", false);
+    if (m_step != Step::Idle) Stop(LocText{ I18n::Key("status_plugin_disabled") }, false);
     m_blocker.Uninstall();
     FlushSettingsIfDue(true);
     m_walkers.Clear();
@@ -166,25 +196,25 @@ void BeltTogglePlugin::FlushSettingsIfDue(bool force) {
     if (m_loadBlocked) KeepUnreadableCopy(DirectoryPath());
     if (SaveSettingsTo(DirectoryPath(), m_settings)) {
         m_dirty = false;
-        m_saveError.clear();
+        m_saveError = nullptr;
         if (m_loadBlocked) {
             m_loadBlocked = false;
             ctx()->Log.Warn("[BeltToggle] Replaced the unreadable config/settings.json after a settings change");
         }
     } else {
         m_dirtySince = Clock::now();
-        m_saveError = "Could not write config/settings.json (is the folder read-only?). Retrying.";
+        m_saveError = I18n::Key("notice_settings_not_written");
     }
 }
 
 // ---- gates -----------------------------------------------------------------
 
-bool BeltTogglePlugin::GatesOpen(std::string* why) const {
+bool BeltTogglePlugin::GatesOpen(const char** whyKey) const {
     const char* reason = nullptr;
-    if (!ctx()->Game.IsInGame()) reason = "you are not in an area";
-    else if (!ctx()->Game.IsForeground()) reason = "the game window is not in front";
-    else if (ctx()->Game.IsMenuVisible()) reason = "the POEFixer menu is open";
-    if (reason && why) *why = reason;
+    if (!ctx()->Game.IsInGame()) reason = I18n::Key("reason_not_in_area");
+    else if (!ctx()->Game.IsForeground()) reason = I18n::Key("reason_not_in_front");
+    else if (ctx()->Game.IsMenuVisible()) reason = I18n::Key("reason_menu_open");
+    if (reason && whyKey) *whyKey = reason;
     return reason == nullptr;
 }
 
@@ -211,7 +241,7 @@ std::string BeltTogglePlugin::WalkerMarker(const PluginSDK::Entity& e) {
             for (const PluginSDK::MonsterMod& mod : ctx()->Components.EnumerateMonsterMods(e.Components.OMP)) {
                 if (m_keywords.Matches(mod.Id) || m_keywords.Matches(mod.Name) || m_keywords.Matches(mod.Metadata)) {
                     memo.walker = true;
-                    memo.marker = "modifier " + (mod.Name.empty() ? mod.Id : mod.Name + " (" + mod.Id + ")");
+                    memo.marker = kMarkerModifier + (mod.Name.empty() ? mod.Id : mod.Name + " (" + mod.Id + ")");
                     break;
                 }
             }
@@ -222,7 +252,7 @@ std::string BeltTogglePlugin::WalkerMarker(const PluginSDK::Entity& e) {
     // Buffs come and go, so they are read again on each scan (off by default).
     if (m_settings.checkMonsterBuffs && e.Components.HasBuffs()) {
         for (const PluginSDK::Buff& b : ctx()->Components.EnumerateBuffs(e.Components.Buffs))
-            if (m_keywords.Matches(b.Name)) return "buff " + b.Name;
+            if (m_keywords.Matches(b.Name)) return kMarkerBuff + b.Name;
     }
     return {};
 }
@@ -257,22 +287,22 @@ void BeltTogglePlugin::ScanWalkers(Clock::time_point now) {
             if (dx * dx + dy * dy > maxD2) continue;
             marker = WalkerMarker(e);
             if (marker.empty()) continue;
-            m_lastWalker = marker;
+            m_lastWalker = MarkerText(marker);
         }
         if (m_walkers.Observe(e.Id, !marker.empty(), marker, alive, t)) {
             const WalkerTracker::Track* tr = m_walkers.Find(e.Id);
             m_pending = true;
             m_pendingSince = now;
-            m_status = "A Walker died (" + (tr ? tr->marker : std::string("?")) + ").";
+            m_status = WalkerDiedText(tr ? tr->marker : std::string());
             m_statusWarning = false;
-            ctx()->Log.Info(("[BeltToggle] " + m_status).c_str());
+            ctx()->Log.Info(("[BeltToggle] " + Render(m_status, &English)).c_str());
         }
     }
     uint32_t vanished = 0;
     if (m_walkers.EndScan(t, m_settings.vanishCountsAsKill, kVanishSeconds, kForgetSeconds, vanished)) {
         m_pending = true;
         m_pendingSince = now;
-        m_status = "A tracked Walker vanished; counted as killed.";
+        m_status = LocText{ I18n::Key("status_walker_vanished") };
         m_statusWarning = false;
         ctx()->Log.Info("[BeltToggle] A tracked Walker vanished; counted as killed");
     }
@@ -290,9 +320,9 @@ void BeltTogglePlugin::ScanStolenBuff(Clock::time_point now) {
     if (appeared && !(m_settings.blockTownHideout && ctx()->Game.IsTownOrHideout())) {
         m_pending = true;
         m_pendingSince = now;
-        m_status = "New stolen modifier: " + fresh + ".";
+        m_status = LocText{ I18n::Key("status_new_stolen_modifier"), { { "name", fresh } } };
         m_statusWarning = false;
-        ctx()->Log.Info(("[BeltToggle] " + m_status).c_str());
+        ctx()->Log.Info(("[BeltToggle] " + Render(m_status, &English)).c_str());
     }
 }
 
@@ -316,14 +346,15 @@ void BeltTogglePlugin::RunTriggers(Clock::time_point now) {
     if (!m_pending) return;
     if (now - m_pendingSince > kPendingExpiry) {
         m_pending = false;
-        m_status = "A trigger was dropped: the sequence could not start within 10 seconds.";
+        m_status = LocText{ I18n::Key("status_trigger_dropped") };
         m_statusWarning = true;
         return;
     }
     if (now - m_lastTrigger < std::chrono::milliseconds(m_settings.cooldownMs)) return;
     if (!GatesOpen(nullptr)) return;  // wait (up to the expiry) for the game to be usable
     m_pending = false;
-    TryStart(static_cast<TriggerMode>(m_settings.triggerMode) == TriggerMode::WalkerDeath ? "Walker killed" : "stolen modifier");
+    TryStart(static_cast<TriggerMode>(m_settings.triggerMode) == TriggerMode::WalkerDeath
+                 ? I18n::Key("start_reason_walker") : I18n::Key("start_reason_stolen"));
 }
 
 // ---- belt location ---------------------------------------------------------
@@ -408,39 +439,39 @@ void BeltTogglePlugin::GoTo(Step next, int waitMs) {
     m_stepAt = m_stepStarted + std::chrono::milliseconds(waitMs);
 }
 
-bool BeltTogglePlugin::TryStart(const char* reason) {
+bool BeltTogglePlugin::TryStart(const char* reasonKey) {
     if (m_step != Step::Idle) {
-        m_status = "Already running.";
+        m_status = LocText{ I18n::Key("status_already_running") };
         return false;
     }
     m_statusAt = Clock::now();
-    std::string why;
+    const char* why = nullptr;
     if (!GatesOpen(&why)) {
-        m_status = "Not started: " + why + ".";
+        m_status = LocText{ I18n::Key("status_not_started"), { { "reason", why, true } } };
         m_statusWarning = true;
         return false;
     }
     // A small snapshot (players only) for the pause and town flags.
     const PluginSDK::Snapshot s = ctx()->Game.GetSnapshot(PluginSDK::EntityType::Player);
     if (s.IsPaused || s.Vitals.IsPaused) {
-        m_status = "Not started: the game is paused.";
+        m_status = LocText{ I18n::Key("status_not_started_paused") };
         m_statusWarning = true;
         return false;
     }
     if (m_settings.blockTownHideout && (s.IsTown || s.IsHideout)) {
-        m_status = "Not started: you are in town or a hideout.";
+        m_status = LocText{ I18n::Key("status_not_started_town") };
         m_statusWarning = true;
         return false;
     }
     if (!GetCursorPos(&m_originalCursor)) {
-        m_status = "Not started: the mouse position could not be read.";
+        m_status = LocText{ I18n::Key("status_not_started_cursor") };
         m_statusWarning = true;
         return false;
     }
     if (!m_settings.autoBeltDetection) {
         const std::optional<POINT> p = ManualPointScreen();
         if (!p) {
-            m_status = "Not started: no belt position. Pick one, or turn on automatic belt detection.";
+            m_status = LocText{ I18n::Key("status_not_started_no_position") };
             m_statusWarning = true;
             return false;
         }
@@ -460,13 +491,13 @@ bool BeltTogglePlugin::TryStart(const char* reason) {
     } else {
         GoTo(Step::OpenDown, 30);
     }
-    m_status = std::string("Swapping the belt (") + reason + ").";
+    m_status = LocText{ I18n::Key("status_swapping"), { { "reason", reasonKey, true } } };
     m_statusWarning = false;
-    ctx()->Log.Info(("[BeltToggle] Sequence started: " + std::string(reason)).c_str());
+    ctx()->Log.Info(("[BeltToggle] Sequence started: " + std::string(English(reasonKey))).c_str());
     return true;
 }
 
-void BeltTogglePlugin::Stop(const std::string& message, bool warning) {
+void BeltTogglePlugin::Stop(LocText message, bool warning) {
     if (m_step != Step::Idle) {
         // Never leave an injected key or button pressed.
         if (m_step == Step::OpenUp || m_step == Step::CloseUp) Input::KeyUp(m_settings.inventoryKey);
@@ -475,29 +506,30 @@ void BeltTogglePlugin::Stop(const std::string& message, bool warning) {
     }
     m_step = Step::Idle;
     m_blocker.Uninstall();
-    m_status = message;
+    m_status = std::move(message);
     m_statusWarning = warning;
     m_statusAt = Clock::now();
     m_tookOff = false;
-    if (warning) ctx()->Log.Warn(("[BeltToggle] " + message).c_str());
+    if (warning) ctx()->Log.Warn(("[BeltToggle] " + Render(m_status, &English)).c_str());
 }
 
 void BeltTogglePlugin::Tick(Clock::time_point now) {
     if (m_step == Step::Idle) return;
-    const char* beltNote = m_tookOff ? " The belt was already taken off: check that it is back on." : "";
+    const char* beltNote = m_tookOff ? I18n::Key("status_belt_note") : nullptr;
     if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
-        Stop(std::string("Cancelled with Esc.") + beltNote, m_tookOff);
+        Stop(LocText{ I18n::Key("status_cancelled_esc"), {}, beltNote }, m_tookOff);
         return;
     }
-    std::string why;
+    const char* why = nullptr;
     if (!GatesOpen(&why)) {
-        Stop("Stopped: " + why + "." + beltNote, true);
+        Stop(LocText{ I18n::Key("status_stopped"), { { "reason", why, true } }, beltNote }, true);
         return;
     }
     // Generous upper bound for every step, scan wait and retry at the chosen delay.
     const int limitMs = m_settings.delayMs * 10 + kScanTimeoutMs * 8 + 1000;
     if (Elapsed(m_sequenceStarted, now) > limitMs) {
-        Stop(std::string("Stopped: the sequence took too long.") + beltNote, true);
+        Stop(LocText{ I18n::Key("status_stopped"), { { "reason", I18n::Key("reason_too_long"), true } }, beltNote },
+             true);
         return;
     }
     if (now < m_stepAt) return;
@@ -518,8 +550,7 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
                     GoTo(Step::OpenDown, 0);
                     break;
                 case OpenAction::StopNoAnswer:
-                    Stop("No belt slot information from the game. Pick a manual position, or try again in a moment.",
-                         true);
+                    Stop(LocText{ I18n::Key("status_no_belt_information") }, true);
                     break;
             }
             break;
@@ -546,38 +577,38 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
             const BeltView v = ReadBelt(false);
             const bool fresh = m_scanStampBefore == 0 || v.stamp == 0 || v.stamp != m_scanStampBefore;
             if (!fresh && Elapsed(m_stepStarted, now) < kScanTimeoutMs) return;
-            char info[160];
             const BeltTarget target = ChooseBeltTarget(v.known, v.visible, m_settings.haveManualPoint);
             if (target == BeltTarget::Detected) {
                 if (!v.equipped) {
-                    Stop("No belt is equipped.", true);
+                    Stop(LocText{ I18n::Key("status_no_belt_equipped") }, true);
                     return;
                 }
                 if (!ToScreen(v.x, v.y, m_target)) {
-                    Stop("The belt position could not be converted to the screen.", true);
+                    Stop(LocText{ I18n::Key("status_belt_not_converted") }, true);
                     return;
                 }
-                std::snprintf(info, sizeof(info), "Found automatically at %ld, %ld%s%s", m_target.x, m_target.y,
-                              v.item.empty() ? "" : ": ", v.item.c_str());
-                m_lastBelt = info;
+                if (v.item.empty())
+                    m_lastBelt = LocText{ I18n::Key("diag_belt_found_at"),
+                                          { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) } } };
+                else
+                    m_lastBelt = LocText{ I18n::Key("diag_belt_found_at_item"),
+                                          { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) },
+                                            { "item", v.item } } };
             } else if (target == BeltTarget::StopInventoryClosed) {
                 // The game answered and shows no belt slot: the inventory is not
                 // open. A manual position here would click into the game world.
-                Stop(m_settings.haveManualPoint
-                         ? "The inventory did not open (the picked position was not clicked). Check the inventory "
-                           "key; if the inventory does open, turn off automatic detection to use the picked position."
-                         : "The inventory did not open, or its belt slot is not visible. Check the inventory key.",
+                Stop(LocText{ m_settings.haveManualPoint ? I18n::Key("status_inventory_not_open_picked")
+                                                         : I18n::Key("status_inventory_not_open") },
                      true);
                 return;
             } else if (const std::optional<POINT> p = target == BeltTarget::ManualPoint ? ManualPointScreen()
                                                                                          : std::nullopt) {
                 // No answer from the game at all: the picked position is the only guide.
                 m_target = *p;
-                std::snprintf(info, sizeof(info), "Manual position %ld, %ld (no belt slot information from the game)",
-                              m_target.x, m_target.y);
-                m_lastBelt = info;
+                m_lastBelt = LocText{ I18n::Key("diag_belt_manual_at"),
+                                      { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) } } };
             } else {
-                Stop("The inventory did not open, or its belt slot is not visible. Check the inventory key.", true);
+                Stop(LocText{ I18n::Key("status_inventory_not_open") }, true);
                 return;
             }
             GoTo(Step::Move, 0);
@@ -640,7 +671,7 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
                 }
                 // Leave the inventory open so the player sees where the belt is.
                 m_step = Step::WaitClose;  // so Stop() does not press anything
-                Stop("The belt did not go back on: check your cursor and inventory.", true);
+                Stop(LocText{ I18n::Key("status_belt_not_back") }, true);
                 return;
             }
             m_tookOff = false;
@@ -658,7 +689,7 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
             GoTo(Step::WaitClose, delay);
             break;
         case Step::WaitClose:
-            Stop("Belt toggled.", false);  // also puts the cursor back
+            Stop(LocText{ I18n::Key("status_belt_toggled") }, false);  // also puts the cursor back
             ctx()->Log.Info("[BeltToggle] Belt toggled");
             break;
         case Step::Idle:
@@ -676,7 +707,7 @@ void BeltTogglePlugin::HandleTestHotkey(Clock::time_point /*now*/) {
     const bool down = (GetAsyncKeyState(m_settings.testHotkey) & 0x8000) != 0;
     if (down && !m_testKeyWasDown && m_step == Step::Idle && ctx()->Game.IsInGame() &&
         ctx()->Game.IsForeground() && !ctx()->Game.IsMenuVisible())
-        TryStart("test key");
+        TryStart(I18n::Key("start_reason_test_key"));
     m_testKeyWasDown = down;
 }
 
@@ -698,23 +729,22 @@ void BeltTogglePlugin::HandleCountdowns(Clock::time_point now) {
             }
             m_settings.haveManualPoint = true;
             MarkDirty();
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "Belt position saved: %d, %d.", m_settings.manualX, m_settings.manualY);
-            m_status = buf;
+            m_status = LocText{ I18n::Key("status_position_saved"),
+                                { { "x", Num("%d", m_settings.manualX) }, { "y", Num("%d", m_settings.manualY) } } };
             m_statusWarning = false;
             m_statusAt = now;
         }
     }
     if (m_testPending && now >= m_testAt) {
         m_testPending = false;
-        TryStart("test");
+        TryStart(I18n::Key("start_reason_test"));
     }
 }
 
 void BeltTogglePlugin::DumpPlayerBuffs() {
     const PluginSDK::Entity player = ctx()->Entities.GetPlayer();
     if (!ctx()->Game.IsInGame() || !player.Components.HasBuffs()) {
-        m_status = "Buff list not written: you are not in an area.";
+        m_status = LocText{ I18n::Key("status_buffs_not_written") };
         m_statusWarning = true;
         return;
     }
@@ -728,7 +758,7 @@ void BeltTogglePlugin::DumpPlayerBuffs() {
                       IsNumberedBuffName(b.Name, m_settings.stolenBuffBase) ? "  <- stolen modifier" : "");
         ctx()->Log.Info(line);
     }
-    m_status = "Your buffs were written to the POEFixer log.";
+    m_status = LocText{ I18n::Key("status_buffs_written") };
     m_statusWarning = false;
 }
 
@@ -736,18 +766,18 @@ void BeltTogglePlugin::DumpPlayerBuffs() {
 
 void BeltTogglePlugin::DrawOnScreenMessage(Clock::time_point now) {
     if (!m_settings.showOnScreen) return;
-    char text[256];
+    std::string text;
     bool warning = false;
     if (m_capturing) {
         const int left = std::max(1, static_cast<int>(std::ceil(std::chrono::duration<float>(m_captureAt - now).count())));
-        std::snprintf(text, sizeof(text), "Hover the mouse over your belt slot: saving in %d", left);
+        text = I18n::TrF("overlay_pick_countdown", { { "seconds", Num("%d", left) } });
     } else if (m_testPending) {
         const int left = std::max(1, static_cast<int>(std::ceil(std::chrono::duration<float>(m_testAt - now).count())));
-        std::snprintf(text, sizeof(text), "Belt test in %d. Close the menu and click into the game.", left);
+        text = I18n::TrF("overlay_test_countdown", { { "seconds", Num("%d", left) } });
     } else if (m_step != Step::Idle) {
-        std::snprintf(text, sizeof(text), "Swapping the belt... (Esc cancels)");
+        text = I18n::Tr("overlay_swapping");
     } else if (now - m_statusAt < kMessageTime && m_statusAt.time_since_epoch().count() != 0) {
-        std::snprintf(text, sizeof(text), "%s", m_status.c_str());
+        text = Render(m_status);
         warning = m_statusWarning;
     } else {
         return;
@@ -768,7 +798,7 @@ void BeltTogglePlugin::DrawOnScreenMessage(Clock::time_point now) {
         ImGui::PopStyleColor();
         ImGui::SameLine();
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 28.0f);
-        ImGui::TextUnformatted(text);
+        ImGui::TextUnformatted(text.c_str());
         ImGui::PopTextWrapPos();
     }
     ImGui::End();

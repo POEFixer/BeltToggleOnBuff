@@ -1,6 +1,7 @@
 #include "Settings.h"
 
 #include "AtomicFile.h"
+#include "TextUtil.h"
 
 #include <nlohmann/json.hpp>
 
@@ -70,7 +71,7 @@ void Sanitize(Settings& s) {
     if (!ValidKey(s.inventoryKey)) s.inventoryKey = 'I';
     if (!ValidKey(s.testHotkey)) s.testHotkey = 0x75;
     for (std::string* k : { &s.keywordA, &s.keywordB, &s.stolenBuffBase })
-        if (k->size() > kMaxKeywordLen) k->resize(kMaxKeywordLen);
+        if (k->size() > kMaxKeywordLen) Utf8Truncate(*k, kMaxKeywordLen);
     if (!s.haveManualPoint) s.manualX = s.manualY = 0;
 }
 

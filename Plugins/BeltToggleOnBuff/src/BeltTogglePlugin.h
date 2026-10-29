@@ -9,6 +9,7 @@
 #include "Detection.h"
 #include "Input.h"
 #include "Settings.h"
+#include "Text.h"
 
 #include <chrono>
 #include <optional>
@@ -58,7 +59,7 @@ private:
     void ApplyKeywords();
     float Now() const;
 
-    bool GatesOpen(std::string* why) const;
+    bool GatesOpen(const char** whyKey) const;   // *whyKey: a key of lang/en.json
     void RunTriggers(Clock::time_point now);
     void ScanWalkers(Clock::time_point now);
     void ScanStolenBuff(Clock::time_point now);
@@ -70,10 +71,10 @@ private:
     bool ToScreen(float cx, float cy, POINT& out) const;
     std::optional<POINT> ManualPointScreen() const;
 
-    bool TryStart(const char* reason);
+    bool TryStart(const char* reasonKey);
     void Tick(Clock::time_point now);
     void GoTo(Step next, int waitMs);
-    void Stop(const std::string& message, bool warning);
+    void Stop(LocText message, bool warning);
     void HandleTestHotkey(Clock::time_point now);
     void HandleCountdowns(Clock::time_point now);
     void DumpPlayerBuffs();
@@ -100,7 +101,7 @@ private:
     Clock::time_point m_loadRetryAt{};
     bool m_dirty = false;
     Clock::time_point m_dirtySince{};
-    std::string m_saveError;
+    const char* m_saveError = nullptr;   // a key of lang/en.json; null: none
     Clock::time_point m_enabledAt{};
 
     // Detection
@@ -140,11 +141,11 @@ private:
     bool m_testKeyWasDown = false;
 
     // Status shown in the tab and on screen
-    std::string m_status = "Idle.";
+    LocText m_status{ I18n::Key("status_idle") };
     bool m_statusWarning = false;
     Clock::time_point m_statusAt{};
-    std::string m_lastBelt = "Not looked for yet.";
-    std::string m_lastWalker;
+    LocText m_lastBelt{ I18n::Key("diag_belt_not_looked") };
+    LocText m_lastWalker;   // empty: none seen yet
     BeltView m_beltStatus;
     Clock::time_point m_beltStatusAt{};
 };
