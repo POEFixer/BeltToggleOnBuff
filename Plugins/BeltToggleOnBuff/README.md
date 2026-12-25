@@ -19,7 +19,8 @@ it by hand.
 4. Turn on **Automatic toggle** and choose the **Trigger**.
 
 The plugin only sends input while you are in an area, the game window is in
-front and the POEFixer menu is closed. Press **Esc** at any time to cancel a
+front, the POEFixer menu is closed and POEFixer itself is not using the mouse
+and keyboard (trade, stash or crafting). Press **Esc** at any time to cancel a
 running swap.
 
 ## Settings
@@ -49,7 +50,8 @@ running swap.
 ### Belt slot
 - **Find automatically**: finds the belt slot on screen from the open inventory,
   leaves an inventory that was already open as it was, and checks that the belt
-  is back on afterwards (recommended).
+  is back on afterwards; a belt that stayed on the cursor is clicked back on
+  (recommended).
 - **Manual position**: **Pick (3 s)**, then hover your belt slot within three
   seconds. Used when automatic detection is off, or when the game gives no belt
   slot information; never clicked while the game reports the inventory closed.
@@ -90,7 +92,8 @@ stolen-modifier buff name.
 ## Settings file
 
 `config/settings.json` in the plugin folder. Settings from the original plugin's
-`config/settings.txt` are imported automatically the first time.
+`config/settings.txt` are imported automatically the first time; the old file is
+then renamed to `settings.txt.imported`.
 
 ## Credits
 
