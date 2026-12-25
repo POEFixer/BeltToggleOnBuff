@@ -1,5 +1,10 @@
 #include "Input.h"
 
+#include "SequenceRules.h"
+
+#include <atomic>
+#include <chrono>
+#include <system_error>
 #include <vector>
 
 namespace BeltToggle::Input {
@@ -40,15 +45,23 @@ void SendMouse(int x, int y, DWORD buttonFlags) {
     SendInput(1, &in, sizeof(INPUT));
 }
 
+// The left button up where the cursor is, without moving it.
+void SendLeftUpInPlace() {
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
 bool Held(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 } // namespace
 
-void KeyDown(int vk) { SendKey(vk, false); }
-void KeyUp(int vk) { SendKey(vk, true); }
 void MoveMouse(int x, int y) { SendMouse(x, y, 0); }
-void LeftDown(int x, int y) { SendMouse(x, y, MOUSEEVENTF_LEFTDOWN); }
-void LeftUp(int x, int y) { SendMouse(x, y, MOUSEEVENTF_LEFTUP); }
 
 void ReleaseHeldModifiersAndButtons() {
     std::vector<INPUT> inputs;
@@ -78,43 +91,144 @@ void ReleaseHeldModifiersAndButtons() {
     if (!inputs.empty()) SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
 }
 
-// ---- input blocker ----------------------------------------------------------
-// Low-level hooks run on the installing thread (the overlay's render thread),
-// which pumps messages every frame. The procedures only read one flag.
+// Shared by the plugin (the overlay's thread) and the guard's thread.
+struct SequenceGuard::State {
+    std::atomic<bool> blocking{ false };
+    std::atomic<bool> expired{ false };
+    std::atomic<int64_t> deadlineMs{ 0 };
+    std::atomic<int> heldKey{ 0 };       // 0: none
+    std::atomic<bool> heldLeft{ false };
+    HANDLE stop = nullptr;    // set by Finish
+    HANDLE ready = nullptr;   // set once the hooks are in place
+
+    ~State() {
+        if (stop) CloseHandle(stop);
+        if (ready) CloseHandle(ready);
+    }
+
+    // Each press is released once, by whoever comes first.
+    void ReleaseHeld() {
+        if (const int vk = heldKey.exchange(0)) SendKey(vk, true);
+        if (heldLeft.exchange(false)) SendLeftUpInPlace();
+    }
+};
+
 namespace {
-HumanInputBlocker* g_active = nullptr;
+// The longest Start waits for the hooks (the overlay's thread stands still meanwhile).
+constexpr DWORD kHooksReadyMs = 50;
 }
 
-bool HumanInputBlocker::Install() {
-    if (Installed()) return true;
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&HumanInputBlocker::MouseProc), &self);
-    m_mouse = SetWindowsHookExW(WH_MOUSE_LL, &HumanInputBlocker::MouseProc, self, 0);
-    m_keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, &HumanInputBlocker::KeyboardProc, self, 0);
-    if (Installed()) g_active = this;
-    return Installed();
+// The hooks run on the guard's own thread: each guard sees its own state.
+static thread_local const std::atomic<bool>* t_blocking = nullptr;
+static thread_local const std::atomic<int64_t>* t_deadlineMs = nullptr;
+
+void SequenceGuard::Start(bool blockPlayerInput) {
+    Shutdown();   // the previous sequence's thread was told to end, or ran out of its deadline
+    m_state = std::make_shared<State>();
+    m_state->blocking.store(blockPlayerInput);
+    Beat();
+    m_state->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    m_state->ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!m_state->stop || !m_state->ready) return;
+    try {
+        m_thread = std::thread(&SequenceGuard::Run, m_state, blockPlayerInput);
+    } catch (const std::system_error&) {
+        return;
+    }
+    if (blockPlayerInput) WaitForSingleObject(m_state->ready, kHooksReadyMs);
 }
 
-void HumanInputBlocker::Uninstall() {
-    if (m_mouse) UnhookWindowsHookEx(m_mouse);
-    if (m_keyboard) UnhookWindowsHookEx(m_keyboard);
-    m_mouse = m_keyboard = nullptr;
-    if (g_active == this) g_active = nullptr;
+void SequenceGuard::Beat() {
+    if (m_state) m_state->deadlineMs.store(NowMs() + kGuardDeadlineMs);
 }
 
-LRESULT CALLBACK HumanInputBlocker::MouseProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code >= 0 && g_active) {
+bool SequenceGuard::Expired() const { return m_state && m_state->expired.load(); }
+
+void SequenceGuard::Finish() {
+    if (!m_state) return;
+    m_state->blocking.store(false);
+    if (m_state->stop) SetEvent(m_state->stop);
+}
+
+void SequenceGuard::Shutdown() {
+    Finish();
+    if (m_thread.joinable()) m_thread.join();
+}
+
+// The press is recorded after it was sent and the deadline looked at after that: whichever of the
+// two threads comes last sees the other's half, so a press sent while the deadline ran out is
+// released too.
+void SequenceGuard::PressKey(int vk) {
+    if (!m_state) return;
+    SendKey(vk, false);
+    m_state->heldKey.store(vk);
+    if (m_state->expired.load()) m_state->ReleaseHeld();
+}
+
+void SequenceGuard::ReleaseKey() {
+    if (!m_state) return;
+    if (const int vk = m_state->heldKey.exchange(0)) SendKey(vk, true);
+}
+
+void SequenceGuard::PressLeft(int x, int y) {
+    if (!m_state) return;
+    SendMouse(x, y, MOUSEEVENTF_LEFTDOWN);
+    m_state->heldLeft.store(true);
+    if (m_state->expired.load()) m_state->ReleaseHeld();
+}
+
+void SequenceGuard::ReleaseLeft(int x, int y) {
+    if (m_state && m_state->heldLeft.exchange(false)) SendMouse(x, y, MOUSEEVENTF_LEFTUP);
+}
+
+void SequenceGuard::ReleaseHeld() {
+    if (m_state) m_state->ReleaseHeld();
+}
+
+void SequenceGuard::Run(std::shared_ptr<State> state, bool blockPlayerInput) {
+    HHOOK mouse = nullptr, keyboard = nullptr;
+    if (blockPlayerInput) {
+        t_blocking = &state->blocking;
+        t_deadlineMs = &state->deadlineMs;
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&SequenceGuard::MouseProc), &self);
+        mouse = SetWindowsHookExW(WH_MOUSE_LL, &SequenceGuard::MouseProc, self, 0);
+        keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, &SequenceGuard::KeyboardProc, self, 0);
+    }
+    SetEvent(state->ready);
+    for (;;) {
+        const int64_t left = state->deadlineMs.load() - NowMs();
+        if (left <= 0) {
+            state->expired.store(true);
+            break;
+        }
+        const DWORD r = MsgWaitForMultipleObjects(1, &state->stop, FALSE, static_cast<DWORD>(left), QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) break;
+        // The hook procedures are called from here.
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    if (mouse) UnhookWindowsHookEx(mouse);
+    if (keyboard) UnhookWindowsHookEx(keyboard);
+    if (state->expired.load()) state->ReleaseHeld();
+}
+
+LRESULT CALLBACK SequenceGuard::MouseProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code >= 0 && t_blocking) {
         const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-        if (info && (info->flags & LLMHF_INJECTED) == 0) return 1;
+        if (info && SwallowsInput(t_blocking->load(), t_deadlineMs->load(), NowMs(), (info->flags & LLMHF_INJECTED) != 0, false))
+            return 1;
     }
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
-LRESULT CALLBACK HumanInputBlocker::KeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code >= 0 && g_active) {
+LRESULT CALLBACK SequenceGuard::KeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code >= 0 && t_blocking) {
         const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        if (info && info->vkCode != VK_ESCAPE && (info->flags & LLKHF_INJECTED) == 0) return 1;
+        if (info && SwallowsInput(t_blocking->load(), t_deadlineMs->load(), NowMs(), (info->flags & LLKHF_INJECTED) != 0,
+                                  info->vkCode == VK_ESCAPE))
+            return 1;
     }
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }

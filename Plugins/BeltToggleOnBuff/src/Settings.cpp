@@ -111,7 +111,7 @@ Settings ParseLegacySettings(const std::string& text) {
         else if (key == "CooldownMs") { if (ParseInt(val, iv)) s.cooldownMs = iv; }
         else if (key == "ManualBeltX") { if (ParseInt(val, iv)) s.manualX = iv; }
         else if (key == "ManualBeltY") { if (ParseInt(val, iv)) s.manualY = iv; }
-        // RequireForeground is gone: the plugin never sends input to another window.
+        // RequireForeground is ignored: the plugin never sends input to another window.
     }
     // The original stored the point in screen pixels and used 0,0 for "not set".
     s.haveManualPoint = s.manualX > 0 && s.manualY > 0;
@@ -192,11 +192,12 @@ Settings LoadSettingsFrom(const std::filesystem::path& dir, LoadOrigin& origin) 
             origin = LoadOrigin::Json;
             return s;
         }
-        std::error_code ec;
-        std::filesystem::copy_file(cfg / L"settings.json", cfg / L"settings.json.corrupt",
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-    } else if (PathPresent(cfg / L"settings.json")) {
-        // Present but not readable (locked, denied): not a first start.
+        // Damaged: not a first start, and not a reason to import the original
+        // plugin's old file again.
+        origin = LoadOrigin::Corrupt;
+        return s;
+    }
+    if (PathPresent(cfg / L"settings.json")) {
         origin = LoadOrigin::Unreadable;
         return s;
     }
@@ -212,13 +213,25 @@ Settings LoadSettingsFrom(const std::filesystem::path& dir, LoadOrigin& origin) 
     return s;
 }
 
-bool SaveSettingsTo(const std::filesystem::path& dir, const Settings& s) {
-    return WriteFileAtomic(dir / L"config" / L"settings.json", SerializeJsonSettings(s));
+bool SaveSettingsTo(const std::filesystem::path& dir, const Settings& s, std::string& onDisk) {
+    const std::filesystem::path path = dir / L"config" / L"settings.json";
+    std::string text = SerializeJsonSettings(s);
+    if (text == onDisk && PathPresent(path)) return true;
+    if (!WriteFileAtomic(path, text)) return false;
+    onDisk = std::move(text);
+    return true;
 }
 
-void KeepUnreadableCopy(const std::filesystem::path& dir) {
+void KeepReplacedCopy(const std::filesystem::path& dir, LoadOrigin origin) {
+    const std::filesystem::path path = dir / L"config" / L"settings.json";
+    std::filesystem::path copy = path;
+    copy += origin == LoadOrigin::Corrupt ? L".corrupt" : L".unreadable";
+    ::CopyFileW(path.c_str(), copy.c_str(), FALSE);
+}
+
+void RetireLegacyFile(const std::filesystem::path& dir) {
     const std::filesystem::path cfg = dir / L"config";
-    ::CopyFileW((cfg / L"settings.json").c_str(), (cfg / L"settings.json.unreadable").c_str(), FALSE);
+    ::MoveFileExW((cfg / L"settings.txt").c_str(), (cfg / L"settings.txt.imported").c_str(), MOVEFILE_REPLACE_EXISTING);
 }
 
 } // namespace BeltToggle

@@ -39,6 +39,9 @@
     <ClInclude Include="src\Input.h">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="src\SequenceRules.h">
+      <Filter>src</Filter>
+    </ClInclude>
     <ClInclude Include="src\Settings.h">
       <Filter>src</Filter>
     </ClInclude>

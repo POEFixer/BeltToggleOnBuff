@@ -1,12 +1,12 @@
 // Pure detection rules (no host calls, no ImGui): which monster mods count as
 // a Walker, which player buff is the stolen-modifier buff, when a tracked
 // Walker counts as killed, and when the stolen-modifier buff newly appears.
-// tests/ builds this alone.
+// tests/ builds it without the SDK.
 #pragma once
 
-#include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -19,9 +19,8 @@ inline std::string ToLowerAscii(std::string s) {
     return s;
 }
 
-// Case-insensitive substring test on pre-lowered needle. An empty needle never
-// matches (upstream treated it as "matches everything", so clearing a keyword
-// made every rare monster count as a Walker).
+// Substring test on texts lowered beforehand. An empty needle never matches: a
+// cleared keyword must not make every rare monster a Walker.
 inline bool ContainsLower(const std::string& haystackLower, const std::string& needleLower) {
     return !needleLower.empty() && haystackLower.find(needleLower) != std::string::npos;
 }
@@ -38,8 +37,8 @@ struct WalkerKeywords {
             const size_t e = t.find_last_not_of(" \t");
             if (s != std::string::npos) lowered.push_back(t.substr(s, e - s + 1));
         }
-        // Mod ids the game uses for the two Walker modifiers, kept as a fallback
-        // when the display names are localized.
+        // The game's mod ids of the two Walker modifiers: they match when the
+        // display names are localized.
         for (const char* id : { "monstershroudwalker", "monstershadewalker", "shadewalker", "shroudwalker" })
             lowered.emplace_back(id);
     }
@@ -136,59 +135,42 @@ private:
     std::unordered_map<uint32_t, Track> m_tracks;
 };
 
-// Fires when a matching buff name appears that was not there at the previous
-// check. The first check after Reset() only records the baseline, so a buff
-// you already had when the plugin started does not toggle the belt.
+// Fires when a matching buff name appears that was not there before. A name is
+// forgotten only after it was missing in kForgetAfter checks in a row: one
+// reading without a buff that is still active (the list was read while the game
+// changed it) must not make that buff new. The first check after Reset() only
+// records the baseline, so a buff you already had when the plugin started does
+// not toggle the belt.
 class BuffAppearance {
 public:
-    void Reset() { m_armed = false; m_prev.clear(); }
+    static constexpr int kForgetAfter = 2;
+
+    void Reset() { m_armed = false; m_missed.clear(); }
 
     bool Update(const std::vector<std::string>& matchingNow, std::string* newName = nullptr) {
-        std::set<std::string> now(matchingNow.begin(), matchingNow.end());
+        const std::set<std::string> now(matchingNow.begin(), matchingNow.end());
         bool fired = false;
         if (m_armed) {
             for (const std::string& n : now) {
-                if (!m_prev.count(n)) {
+                if (!m_missed.count(n)) {
                     fired = true;
                     if (newName) *newName = n;
                     break;
                 }
             }
         }
-        m_prev = std::move(now);
+        for (auto it = m_missed.begin(); it != m_missed.end();) {
+            if (!now.count(it->first) && ++it->second >= kForgetAfter) it = m_missed.erase(it);
+            else ++it;
+        }
+        for (const std::string& n : now) m_missed[n] = 0;
         m_armed = true;
         return fired;
     }
 
 private:
     bool m_armed = false;
-    std::set<std::string> m_prev;
+    std::map<std::string, int> m_missed;   // name -> checks in a row without it
 };
-
-// ---- belt sequence decisions (automatic detection on) ------------------------
-// `known`: the host answered for the belt inventory; `visible`: it reports the
-// belt slot on screen (only while the inventory panel is open).
-
-// Before opening: is the inventory already open, should the key be pressed?
-enum class OpenAction { AlreadyOpen, PressKey, StopNoAnswer };
-
-inline OpenAction ChooseOpenAction(bool known, bool visible, bool haveManualPoint) {
-    if (visible) return OpenAction::AlreadyOpen;
-    // Known and not visible: the game reports the inventory closed. Unknown with
-    // a picked position: open it as the manual mode does.
-    if (known || haveManualPoint) return OpenAction::PressKey;
-    return OpenAction::StopNoAnswer;   // nothing to click: press nothing
-}
-
-// After opening: where to click. A picked position is used only when the host
-// cannot answer at all; while it reports the inventory closed, the position
-// would be a click into the game world.
-enum class BeltTarget { Detected, ManualPoint, StopInventoryClosed, StopNoPosition };
-
-inline BeltTarget ChooseBeltTarget(bool known, bool visible, bool haveManualPoint) {
-    if (visible) return BeltTarget::Detected;
-    if (known) return BeltTarget::StopInventoryClosed;
-    return haveManualPoint ? BeltTarget::ManualPoint : BeltTarget::StopNoPosition;
-}
 
 } // namespace BeltToggle

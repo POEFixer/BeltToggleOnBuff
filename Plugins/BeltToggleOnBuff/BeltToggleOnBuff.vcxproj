@@ -98,6 +98,7 @@
     <ClInclude Include="src\BeltTogglePlugin.h" />
     <ClInclude Include="src\Detection.h" />
     <ClInclude Include="src\Input.h" />
+    <ClInclude Include="src\SequenceRules.h" />
     <ClInclude Include="src\Settings.h" />
     <ClInclude Include="src\Text.h" />
     <ClInclude Include="src\TextUtil.h" />

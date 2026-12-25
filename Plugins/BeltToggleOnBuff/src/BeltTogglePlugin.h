@@ -8,6 +8,7 @@
 
 #include "Detection.h"
 #include "Input.h"
+#include "SequenceRules.h"
 #include "Settings.h"
 #include "Text.h"
 
@@ -34,15 +35,10 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
-    enum class Step {
-        Idle, CheckOpen, OpenDown, OpenUp, WaitOpen, Locate, Move,
-        TakeOffDown, TakeOffUp, WaitBetween, PutOnDown, PutOnUp, Verify,
-        CloseDown, CloseUp, WaitClose,
-    };
-
     // What the belt inventory looks like right now (client pixels).
     struct BeltView {
-        bool known = false;     // the host answered for the belt inventory
+        bool supported = false; // the host stamps its readings (not an older one)
+        bool known = false;     // the host has a reading of the belt inventory
         bool visible = false;   // the inventory panel shows the belt slot
         bool equipped = false;  // a belt is in the slot
         float x = 0, y = 0;     // slot centre, game-window client pixels
@@ -50,7 +46,7 @@ private:
         std::string item;
     };
 
-    // ---- core (BeltToggleOnBuff.cpp) --------------------------------------------
+    // BeltToggleOnBuff.cpp
     void SetImGuiContext() const;
     void MarkDirty();
     void FlushSettingsIfDue(bool force);
@@ -67,22 +63,33 @@ private:
     void ResetArea();
 
     int BeltInventoryId();
-    BeltView ReadBelt(bool requestScan);
+    BeltView ReadBelt();
     bool ToScreen(float cx, float cy, POINT& out) const;
     std::optional<POINT> ManualPointScreen() const;
 
+    void SubscribeFrames();
+    void UnsubscribeFrames();
     bool TryStart(const char* reasonKey);
     void Tick(Clock::time_point now);
     void GoTo(Step next, int waitMs);
+    void TakeInput();
+    void ResumeAfterStall(Clock::time_point now);
+    // Asks the host for a scan of one inventory; the step then waits for a reading
+    // newer than `stampBefore` (ScanWait) and asks again while it has none.
+    void BeginScan(int inventoryId, uint64_t stampBefore, Clock::time_point now);
+    void RepeatScan(int inventoryId, Clock::time_point now);
+    void BeginCheckOpen(Clock::time_point now);
+    void BeginLocate(Clock::time_point now);
+    // Takes the belt slot of a current view as the click target; else stops.
+    bool AimAtBelt(const BeltView& v);
     void Stop(LocText message, bool warning);
     void HandleTestHotkey(Clock::time_point now);
     void HandleCountdowns(Clock::time_point now);
     void DumpPlayerBuffs();
 
-    // ---- overlay message (BeltToggleOnBuff.cpp) ---------------------------------
     void DrawOnScreenMessage(Clock::time_point now);
 
-    // ---- settings tab (SettingsUI.cpp) ------------------------------------
+    // ui/SettingsUI.cpp
     void DrawSectionTrigger();
     void DrawSectionWalkers();
     void DrawSectionBelt();
@@ -94,13 +101,16 @@ private:
 
     Settings m_settings;
     LoadOrigin m_loadOrigin = LoadOrigin::Defaults;
-    // The settings file exists but could not be read: nothing is written over it
-    // until the player changes a setting; it is read again a few times meanwhile.
+    // The settings file exists but could not be read or is damaged: nothing is
+    // written over it until the player changes a setting; an unreadable one is
+    // read again a few times meanwhile.
     bool m_loadBlocked = false;
     int m_loadRetriesLeft = 0;
     Clock::time_point m_loadRetryAt{};
     bool m_dirty = false;
-    Clock::time_point m_dirtySince{};
+    Clock::time_point m_saveDue{};       // when a pending edit is written
+    std::string m_onDisk;                // the text settings.json holds; empty: not known
+    bool m_saveFailureLogged = false;
     const char* m_saveError = nullptr;   // a key of lang/en.json; null: none
     Clock::time_point m_enabledAt{};
 
@@ -120,16 +130,18 @@ private:
     // Sequence
     Step m_step = Step::Idle;
     Clock::time_point m_stepAt{};       // when the current step may run
-    Clock::time_point m_stepStarted{};  // when the current step began (timeouts)
     Clock::time_point m_sequenceStarted{};
     POINT m_originalCursor{};
     POINT m_target{};
     bool m_openedInventory = false;
     bool m_tookOff = false;
-    int m_putOnRetries = 0;
-    bool m_verifyScanRequested = false;
-    uint64_t m_scanStampBefore = 0;
-    Input::HumanInputBlocker m_blocker;
+    bool m_beltNotChecked = false;      // no reading of the slot after the clicks
+    Clock::time_point m_lastClickAt{};
+    int m_clicksAgain = 0;
+    int m_cursorLooks = 0;              // since the last click
+    ScanWait m_scan;                    // the scan the current step waits for
+    Input::SequenceGuard m_guard;
+    PluginSDK::EventsService::Token m_frameToken;
     int m_beltInventoryId = 0;
     Clock::time_point m_beltLookupAt{};
 
@@ -138,7 +150,7 @@ private:
     bool m_capturing = false;
     Clock::time_point m_testAt{};
     bool m_testPending = false;
-    bool m_testKeyWasDown = false;
+    PressLatch m_testKey;
 
     // Status shown in the tab and on screen
     LocText m_status{ I18n::Key("status_idle") };

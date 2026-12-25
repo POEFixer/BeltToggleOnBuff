@@ -38,7 +38,7 @@ struct Settings {
     bool haveManualPoint = false;
     int manualX = 0;            // game-window client pixels, or screen pixels when manualIsScreen
     int manualY = 0;
-    bool manualIsScreen = false; // imported from the original plugin (screen coordinates)
+    bool manualIsScreen = false; // imported from the original plugin, or picked without a game window
 
     // Test and display
     bool testHotkeyEnabled = false;
@@ -56,16 +56,22 @@ constexpr size_t kMaxKeywordLen = 128;
 void Sanitize(Settings& s);
 
 // Unreadable: a settings file exists but could not be read (locked, access
-// denied); the defaults are returned and must not be written over it.
-enum class LoadOrigin { Defaults, Json, Legacy, Unreadable };
+// denied); Corrupt: settings.json is damaged. Both return the defaults, which
+// must not be written over the file until the player changes a setting.
+enum class LoadOrigin { Defaults, Json, Legacy, Unreadable, Corrupt };
 
 Settings ParseLegacySettings(const std::string& text);
 bool ParseJsonSettings(const std::string& text, Settings& out);
 std::string SerializeJsonSettings(const Settings& s);
 Settings LoadSettingsFrom(const std::filesystem::path& dir, LoadOrigin& origin);
-bool SaveSettingsTo(const std::filesystem::path& dir, const Settings& s);
-// Best effort: copies an unreadable config/settings.json to settings.json.unreadable
-// before the first save replaces it.
-void KeepUnreadableCopy(const std::filesystem::path& dir);
+// Writes config/settings.json, unless `onDisk` (the text it was last read or written
+// as; empty: not known) says that it holds these settings already. False: not written.
+bool SaveSettingsTo(const std::filesystem::path& dir, const Settings& s, std::string& onDisk);
+// Best effort: copies a config/settings.json that could not be loaded (Unreadable or
+// Corrupt) to settings.json.unreadable / .corrupt before the first save replaces it.
+void KeepReplacedCopy(const std::filesystem::path& dir, LoadOrigin origin);
+// Best effort: renames config/settings.txt to settings.txt.imported once settings.json
+// holds the settings, so the original plugin's values are never imported a second time.
+void RetireLegacyFile(const std::filesystem::path& dir);
 
 } // namespace BeltToggle

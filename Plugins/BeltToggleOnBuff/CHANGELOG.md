@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.8
+
+- The first swap in a new area starts reliably, and a belt that stayed on the cursor is clicked back on.
+- "Block my input" can no longer leave the mouse and keyboard blocked.
+- No swap while POEFixer itself trades, stashes or crafts. A trigger that was dropped for this is shown on the screen.
+- Holding the test key toggles the belt once.
+- An old stolen modifier is no longer taken for a new one after a single missed reading.
+- A damaged settings file is reported and kept instead of being replaced.
+
 ## 1.0.7
 
 - Built with the current plugin SDK headers (desktop 398: Path of Exile 2 1.0). Nothing changes in what the plugin does.

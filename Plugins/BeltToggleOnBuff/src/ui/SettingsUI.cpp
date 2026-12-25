@@ -48,8 +48,6 @@ bool WalkerNameField(const char* id, std::string& value, const std::string& engl
 
 } // namespace
 
-// ---- key fields ----------------------------------------------------------------
-
 bool BeltTogglePlugin::KeyField(const char* id, int& vk, const char* tip) {
     int captured = vk;
     if (!Ui::HotkeyCapture(id, &captured, tip, false)) return false;
@@ -62,12 +60,10 @@ bool BeltTogglePlugin::KeyField(const char* id, int& vk, const char* tip) {
         return false;
     }
     vk = captured;
-    m_testKeyWasDown = true;  // the key that was just assigned must not fire the test
+    m_testKey.Hold(0);  // the key that was just assigned must not fire the test
     MarkDirty();
     return true;
 }
-
-// ---- tab -----------------------------------------------------------------------
 
 void BeltTogglePlugin::DrawSettings() {
     SetImGuiContext();
@@ -75,7 +71,8 @@ void BeltTogglePlugin::DrawSettings() {
     const Clock::time_point now = Clock::now();
     if (now - m_beltStatusAt > 500ms) {
         m_beltStatusAt = now;
-        m_beltStatus = ReadBelt(true);
+        if (const int id = BeltInventoryId(); id > 0) ctx()->Inventory.Scan(id);
+        m_beltStatus = ReadBelt();
     }
 
     if (m_saveError) Ux::ColoredWrapped(Ui::Colors().Warning, I18n::Tr(m_saveError));
@@ -369,8 +366,8 @@ void BeltTogglePlugin::DrawSectionDiagnostics() {
             I18n::Key("step_opening_inventory"), I18n::Key("step_waiting_inventory"), I18n::Key("step_finding_slot"),
             I18n::Key("step_moving_to_belt"), I18n::Key("step_taking_off"), I18n::Key("step_taking_off"),
             I18n::Key("step_waiting"), I18n::Key("step_putting_on"), I18n::Key("step_putting_on"),
-            I18n::Key("step_checking_belt"), I18n::Key("step_closing_inventory"), I18n::Key("step_closing_inventory"),
-            I18n::Key("step_finishing") };
+            I18n::Key("step_checking_belt"), I18n::Key("step_checking_belt"), I18n::Key("step_closing_inventory"),
+            I18n::Key("step_closing_inventory"), I18n::Key("step_finishing") };
         static_assert(sizeof(kStepNames) / sizeof(kStepNames[0]) == static_cast<size_t>(Step::WaitClose) + 1);
         const char* state = I18n::Tr("diag_state");
         const char* lastBelt = I18n::Tr("diag_last_belt");

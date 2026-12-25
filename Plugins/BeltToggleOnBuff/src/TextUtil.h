@@ -38,7 +38,6 @@ inline size_t Utf8CutLength(std::string_view s, size_t maxBytes) {
     return cut;
 }
 
-// `s` cut to at most maxBytes bytes on a character boundary.
 inline void Utf8Truncate(std::string& s, size_t maxBytes) { s.resize(Utf8CutLength(s, maxBytes)); }
 
 } // namespace BeltToggle

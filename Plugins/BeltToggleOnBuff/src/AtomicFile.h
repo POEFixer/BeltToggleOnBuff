@@ -1,6 +1,6 @@
 // Small file helpers: whole-file read and an atomic replace (temp file in the
-// same folder, flushed, then MoveFileExW over the target), so a crash or a
-// full disk never leaves a half-written settings file behind.
+// same folder, flushed to the disk, then MoveFileExW over the target), so a
+// crash, a power cut or a full disk never leaves a half-written settings file.
 #pragma once
 
 #include <Windows.h>
@@ -39,22 +39,19 @@ inline bool WriteFileAtomic(const std::filesystem::path& path, const std::string
     std::filesystem::create_directories(path.parent_path(), ec);
     std::filesystem::path tmp = path;
     tmp += L".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) return false;
-        out.write(data.data(), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-    }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    const HANDLE file = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = ::WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+                    written == data.size();
+    // The bytes reach the disk before the rename does: renamed first, a power cut
+    // or a frozen PC can leave the new name with an empty file behind it. Best
+    // effort: a drive that cannot flush still gets the file.
+    if (ok) ::FlushFileBuffers(file);
+    ::CloseHandle(file);
+    if (ok && ::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    ::DeleteFileW(tmp.c_str());
+    return false;
 }
 
 } // namespace BeltToggle

@@ -10,6 +10,7 @@
 #include "../../../POEFixer/imgui/imgui_internal.h"
 #include "../../../POEFixer/plugin_sdk/PluginUi.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,7 +19,7 @@
 POEFIXER_PLUGIN_INFO(
     "BeltToggleOnBuff",
     "Belt Toggle On Buff",
-    "1.0.7",
+    "1.0.8",
     "1k4ru5g3, POEFixer",
     "Re-equips your belt automatically (open inventory, two clicks, close) when a Walker monster dies near you or a new stolen-modifier buff appears.")
 
@@ -28,12 +29,14 @@ namespace {
 using namespace std::chrono_literals;
 
 constexpr auto kSaveDelay = 1000ms;
+constexpr auto kSaveRetry = 10s;   // after a write that failed
 // A settings file that was locked at load is read again this often, this many times.
 constexpr auto kLoadRetryEvery = 2s;
 constexpr int kLoadRetries = 15;
 constexpr int kHoldMs = 35;                // key / button held between down and up
 constexpr int kCheckOpenTimeoutMs = 300;   // waiting for the first belt scan
-constexpr int kScanTimeoutMs = 600;        // waiting for a scan after a step
+constexpr int kScanTimeoutMs = 600;        // waiting for a scan after a step, or for the panel to open
+constexpr int kLookAgainMs = 200;          // between two looks at the slot (more with a longer step delay)
 constexpr auto kPendingExpiry = 10s;       // a trigger that cannot run in time is dropped
 constexpr auto kMessageTime = 2500ms;      // how long a result stays on screen
 constexpr float kVanishSeconds = 0.6f;
@@ -45,9 +48,12 @@ bool ContainsNoCase(const std::string& hay, const char* needle) {
     return ToLowerAscii(hay).find(ToLowerAscii(needle)) != std::string::npos;
 }
 
-int Elapsed(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point now) {
-    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count());
+int64_t Elapsed(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point now) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
 }
+
+// The rules of SequenceRules.h take plain milliseconds.
+int64_t ToMs(std::chrono::steady_clock::time_point t) { return Elapsed({}, t); }
 
 // The English text of a key: the log stays English whatever the program language.
 const char* English(const char* key) {
@@ -83,7 +89,7 @@ LocText WalkerDiedText(const std::string& marker) {
 } // namespace
 
 BeltTogglePlugin::~BeltTogglePlugin() {
-    m_blocker.Uninstall();
+    m_guard.Shutdown();
 }
 
 void BeltTogglePlugin::SetImGuiContext() const {
@@ -125,11 +131,45 @@ void BeltTogglePlugin::OnEnable(bool /*isGameAttached*/) {
     AdoptLoaded(origin, std::move(loaded));
 }
 
+// A running sequence is driven by the host's frame event, not by DrawUI: the host pauses
+// DrawUI of a plugin whose drawing is slow, and a swap must not stop half way. Subscribed
+// only from a sequence's start to the first idle DrawUI after it, so it costs nothing in
+// between (never dropped from inside the callback itself).
+void BeltTogglePlugin::SubscribeFrames() {
+    if (m_frameToken.Valid()) return;
+    auto& events = const_cast<PluginSDK::EventsService&>(ctx()->Events);
+    m_frameToken = events.OnFrame([this] {
+        try {
+            Tick(Clock::now());
+        } catch (...) {   // out of memory: end the sequence with nothing held or blocked
+            m_guard.ReleaseHeld();
+            m_guard.Finish();
+            m_step = Step::Idle;
+        }
+    });
+}
+
+void BeltTogglePlugin::UnsubscribeFrames() {
+    if (!m_frameToken.Valid()) return;
+    const_cast<PluginSDK::EventsService&>(ctx()->Events).Unsubscribe(m_frameToken);
+    m_frameToken = {};
+}
+
 void BeltTogglePlugin::AdoptLoaded(LoadOrigin origin, Settings&& loaded) {
     m_settings = std::move(loaded);
     m_loadOrigin = origin;
     ApplyKeywords();
     m_saveError = nullptr;
+    m_saveFailureLogged = false;
+    m_onDisk = origin == LoadOrigin::Json ? SerializeJsonSettings(m_settings) : std::string();
+    if (origin == LoadOrigin::Corrupt) {
+        m_loadBlocked = true;
+        m_loadRetriesLeft = 0;
+        m_saveError = I18n::Key("notice_settings_damaged");
+        ctx()->Log.Warn("[BeltToggle] config/settings.json is damaged; the defaults are in use and it is replaced only "
+                        "if a setting is changed");
+        return;
+    }
     if (origin == LoadOrigin::Unreadable) {
         m_loadBlocked = true;
         m_saveError = I18n::Key("notice_settings_unreadable");
@@ -142,6 +182,7 @@ void BeltTogglePlugin::AdoptLoaded(LoadOrigin origin, Settings&& loaded) {
         m_dirty = true;
         FlushSettingsIfDue(true);
     }
+    if (!m_dirty) RetireLegacyFile(DirectoryPath());
     if (origin == LoadOrigin::Legacy)
         ctx()->Log.Info("[BeltToggle] Imported settings from config/settings.txt into config/settings.json");
 }
@@ -167,8 +208,9 @@ void BeltTogglePlugin::RetryBlockedLoad() {
 }
 
 void BeltTogglePlugin::OnDisable() {
+    UnsubscribeFrames();
     if (m_step != Step::Idle) Stop(LocText{ I18n::Key("status_plugin_disabled") }, false);
-    m_blocker.Uninstall();
+    m_guard.Shutdown();
     FlushSettingsIfDue(true);
     m_walkers.Clear();
     m_markerMemo.clear();
@@ -184,41 +226,43 @@ void BeltTogglePlugin::SaveSettings() {
 }
 
 void BeltTogglePlugin::MarkDirty() {
-    if (!m_dirty) m_dirtySince = Clock::now();
+    if (!m_dirty) m_saveDue = Clock::now() + kSaveDelay;
     m_dirty = true;
     if (m_loadBlocked) m_loadRetriesLeft = 0;   // the player's edit wins over a later read
 }
 
 void BeltTogglePlugin::FlushSettingsIfDue(bool force) {
     if (!m_dirty) return;
-    if (!force && Clock::now() - m_dirtySince < kSaveDelay) return;
-    // Only an edit reaches here while blocked: keep the unreadable file aside first.
-    if (m_loadBlocked) KeepUnreadableCopy(DirectoryPath());
-    if (SaveSettingsTo(DirectoryPath(), m_settings)) {
+    if (!force && Clock::now() < m_saveDue) return;
+    // Only an edit reaches here while blocked: keep the file it replaces aside first.
+    if (m_loadBlocked) KeepReplacedCopy(DirectoryPath(), m_loadOrigin);
+    if (SaveSettingsTo(DirectoryPath(), m_settings, m_onDisk)) {
         m_dirty = false;
         m_saveError = nullptr;
+        m_saveFailureLogged = false;
         if (m_loadBlocked) {
             m_loadBlocked = false;
-            ctx()->Log.Warn("[BeltToggle] Replaced the unreadable config/settings.json after a settings change");
+            ctx()->Log.Warn("[BeltToggle] Replaced config/settings.json, which could not be read, after a settings change");
         }
     } else {
-        m_dirtySince = Clock::now();
+        // The edit stays pending; the next try is not on the next frame.
+        m_saveDue = Clock::now() + kSaveRetry;
         m_saveError = I18n::Key("notice_settings_not_written");
+        if (!m_saveFailureLogged) ctx()->Log.Warn("[BeltToggle] config/settings.json could not be written; trying again");
+        m_saveFailureLogged = true;
     }
 }
-
-// ---- gates -----------------------------------------------------------------
 
 bool BeltTogglePlugin::GatesOpen(const char** whyKey) const {
     const char* reason = nullptr;
     if (!ctx()->Game.IsInGame()) reason = I18n::Key("reason_not_in_area");
     else if (!ctx()->Game.IsForeground()) reason = I18n::Key("reason_not_in_front");
     else if (ctx()->Game.IsMenuVisible()) reason = I18n::Key("reason_menu_open");
+    // The program's own clicks and keys: ours in between would break its trip or purchase.
+    else if (ctx()->Game.IsHostAutomationActive()) reason = I18n::Key("reason_host_automation");
     if (reason && whyKey) *whyKey = reason;
     return reason == nullptr;
 }
-
-// ---- detection -------------------------------------------------------------
 
 void BeltTogglePlugin::ResetArea() {
     // Entity ids are reused by the next area: forget every tracked monster.
@@ -348,6 +392,7 @@ void BeltTogglePlugin::RunTriggers(Clock::time_point now) {
         m_pending = false;
         m_status = LocText{ I18n::Key("status_trigger_dropped") };
         m_statusWarning = true;
+        m_statusAt = now;
         return;
     }
     if (now - m_lastTrigger < std::chrono::milliseconds(m_settings.cooldownMs)) return;
@@ -356,8 +401,6 @@ void BeltTogglePlugin::RunTriggers(Clock::time_point now) {
     TryStart(static_cast<TriggerMode>(m_settings.triggerMode) == TriggerMode::WalkerDeath
                  ? I18n::Key("start_reason_walker") : I18n::Key("start_reason_stolen"));
 }
-
-// ---- belt location ---------------------------------------------------------
 
 int BeltTogglePlugin::BeltInventoryId() {
     if (m_beltInventoryId > 0) return m_beltInventoryId;
@@ -378,15 +421,15 @@ int BeltTogglePlugin::BeltInventoryId() {
     return m_beltInventoryId = contains;
 }
 
-BeltTogglePlugin::BeltView BeltTogglePlugin::ReadBelt(bool requestScan) {
+BeltTogglePlugin::BeltView BeltTogglePlugin::ReadBelt() {
     BeltView v;
     const int id = BeltInventoryId();
     if (id <= 0) return v;
-    if (requestScan) ctx()->Inventory.Scan(id);
     PluginSDK::Inventory inv;
     const PluginSDK::InventorySnapshot snap = ctx()->Inventory.ReadSnapshot(id);
+    v.supported = snap.Supported;
     if (snap.Supported) {
-        if (!snap.Ready) return v;
+        if (!snap.Ready) return v;   // not read in this area yet
         inv = snap.Value;
         v.stamp = snap.ScanStamp;
     } else {
@@ -430,18 +473,60 @@ std::optional<POINT> BeltTogglePlugin::ManualPointScreen() const {
     return p;
 }
 
-// ---- the sequence ----------------------------------------------------------
-
 void BeltTogglePlugin::GoTo(Step next, int waitMs) {
     m_step = next;
-    m_verifyScanRequested = false;
-    m_stepStarted = Clock::now();
-    m_stepAt = m_stepStarted + std::chrono::milliseconds(waitMs);
+    m_scan.Stop();
+    m_stepAt = Clock::now() + std::chrono::milliseconds(waitMs);
+}
+
+// From here the mouse and keyboard are the sequence's: blocked for the player when he chose
+// that, and nothing he holds stays pressed.
+void BeltTogglePlugin::TakeInput() {
+    m_guard.Start(m_settings.blockHumanInput);
+    Input::ReleaseHeldModifiersAndButtons();
+}
+
+void BeltTogglePlugin::BeginScan(int inventoryId, uint64_t stampBefore, Clock::time_point now) {
+    m_scan.Begin(stampBefore, ToMs(now));
+    if (inventoryId > 0) ctx()->Inventory.Scan(inventoryId);
+}
+
+void BeltTogglePlugin::RepeatScan(int inventoryId, Clock::time_point now) {
+    if (m_scan.AskAgain(ToMs(now)) && inventoryId > 0) ctx()->Inventory.Scan(inventoryId);
+}
+
+void BeltTogglePlugin::BeginCheckOpen(Clock::time_point now) {
+    GoTo(Step::CheckOpen, 0);
+    BeginScan(BeltInventoryId(), ReadBelt().stamp, now);
+}
+
+void BeltTogglePlugin::BeginLocate(Clock::time_point now) {
+    GoTo(Step::Locate, 0);
+    BeginScan(BeltInventoryId(), ReadBelt().stamp, now);
+}
+
+bool BeltTogglePlugin::AimAtBelt(const BeltView& v) {
+    if (!v.equipped) {
+        Stop(LocText{ I18n::Key("status_no_belt_equipped") }, true);
+        return false;
+    }
+    if (!ToScreen(v.x, v.y, m_target)) {
+        Stop(LocText{ I18n::Key("status_belt_not_converted") }, true);
+        return false;
+    }
+    if (v.item.empty())
+        m_lastBelt = LocText{ I18n::Key("diag_belt_found_at"),
+                              { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) } } };
+    else
+        m_lastBelt = LocText{ I18n::Key("diag_belt_found_at_item"),
+                              { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) }, { "item", v.item } } };
+    return true;
 }
 
 bool BeltTogglePlugin::TryStart(const char* reasonKey) {
     if (m_step != Step::Idle) {
         m_status = LocText{ I18n::Key("status_already_running") };
+        m_statusWarning = false;
         return false;
     }
     m_statusAt = Clock::now();
@@ -480,17 +565,14 @@ bool BeltTogglePlugin::TryStart(const char* reasonKey) {
 
     m_openedInventory = false;
     m_tookOff = false;
-    m_putOnRetries = 0;
+    m_beltNotChecked = false;
+    m_clicksAgain = 0;
+    m_cursorLooks = 0;
     m_lastTrigger = m_sequenceStarted = Clock::now();
-    if (m_settings.blockHumanInput) m_blocker.Install();
-    Input::ReleaseHeldModifiersAndButtons();
-    if (m_settings.autoBeltDetection) {
-        const BeltView v = ReadBelt(true);
-        m_scanStampBefore = v.stamp;
-        GoTo(Step::CheckOpen, 0);
-    } else {
-        GoTo(Step::OpenDown, 30);
-    }
+    SubscribeFrames();
+    TakeInput();
+    if (m_settings.autoBeltDetection) BeginCheckOpen(m_sequenceStarted);
+    else GoTo(Step::OpenDown, 30);
     m_status = LocText{ I18n::Key("status_swapping"), { { "reason", reasonKey, true } } };
     m_statusWarning = false;
     ctx()->Log.Info(("[BeltToggle] Sequence started: " + std::string(English(reasonKey))).c_str());
@@ -499,18 +581,35 @@ bool BeltTogglePlugin::TryStart(const char* reasonKey) {
 
 void BeltTogglePlugin::Stop(LocText message, bool warning) {
     if (m_step != Step::Idle) {
-        // Never leave an injected key or button pressed.
-        if (m_step == Step::OpenUp || m_step == Step::CloseUp) Input::KeyUp(m_settings.inventoryKey);
-        if (m_step == Step::TakeOffUp || m_step == Step::PutOnUp) Input::LeftUp(m_target.x, m_target.y);
-        SetCursorPos(m_originalCursor.x, m_originalCursor.y);
+        m_guard.ReleaseHeld();   // never leave an injected key or button pressed
+        // Once the guard gave the input back, the cursor is where the player moved it; while
+        // the program's own automation runs, it is where that is about to click.
+        if (!m_guard.Expired() && !ctx()->Game.IsHostAutomationActive())
+            SetCursorPos(m_originalCursor.x, m_originalCursor.y);
+        m_testKey.Hold(kKeyRepeatSettleMs);   // a test key still held down is not a new press
     }
     m_step = Step::Idle;
-    m_blocker.Uninstall();
+    m_scan.Stop();
+    m_guard.Finish();
     m_status = std::move(message);
     m_statusWarning = warning;
     m_statusAt = Clock::now();
     m_tookOff = false;
     if (warning) ctx()->Log.Warn(("[BeltToggle] " + Render(m_status, &English)).c_str());
+}
+
+// The overlay's thread did not come here for longer than the guard allows, and since then the player
+// has had the mouse and keyboard. Block him again, and look at the slot anew before the next click or
+// key instead of trusting what was read before (StepAfterStall).
+void BeltTogglePlugin::ResumeAfterStall(Clock::time_point now) {
+    TakeInput();
+    if (!m_settings.autoBeltDetection) return;   // nothing to look at: go on as before
+    switch (StepAfterStall(m_step)) {
+        case Step::CheckOpen: BeginCheckOpen(now); break;
+        case Step::Locate: BeginLocate(now); break;
+        case Step::Verify: GoTo(Step::Verify, 0); break;   // asks for its scan itself
+        default: break;
+    }
 }
 
 void BeltTogglePlugin::Tick(Clock::time_point now) {
@@ -532,19 +631,24 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
              true);
         return;
     }
+    if (m_guard.Expired()) ResumeAfterStall(now);
+    else m_guard.Beat();
     if (now < m_stepAt) return;
 
     const int delay = m_settings.delayMs;
+    const int64_t nowMs = ToMs(now);
     switch (m_step) {
         case Step::CheckOpen: {
             // Is the inventory already open? Then it must not be toggled shut.
-            const BeltView v = ReadBelt(false);
-            const bool fresh = v.stamp == 0 || v.stamp != m_scanStampBefore;
-            if (!fresh && Elapsed(m_stepStarted, now) < kCheckOpenTimeoutMs) return;
-            switch (ChooseOpenAction(v.known, v.visible, m_settings.haveManualPoint)) {
+            const BeltView v = ReadBelt();
+            const ScanAnswer answer = m_scan.Observe(v.supported, v.known, v.stamp, nowMs, kCheckOpenTimeoutMs);
+            switch (ChooseOpenAction(answer, v.known, v.visible, m_settings.haveManualPoint)) {
+                case OpenAction::Wait:
+                    RepeatScan(BeltInventoryId(), now);
+                    break;
                 case OpenAction::AlreadyOpen:
-                    m_scanStampBefore = 0;  // the view is current: Locate can use it directly
-                    GoTo(Step::Locate, 0);
+                    if (answer != ScanAnswer::Fresh) BeginLocate(now);   // an old view: look again first
+                    else if (AimAtBelt(v)) GoTo(Step::Move, 0);
                     break;
                 case OpenAction::PressKey:
                     GoTo(Step::OpenDown, 0);
@@ -556,60 +660,51 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
             break;
         }
         case Step::OpenDown:
-            Input::KeyDown(m_settings.inventoryKey);
+            m_guard.PressKey(m_settings.inventoryKey);
             m_openedInventory = true;
             GoTo(Step::OpenUp, kHoldMs);
             break;
         case Step::OpenUp:
-            Input::KeyUp(m_settings.inventoryKey);
+            m_guard.ReleaseKey();
             GoTo(Step::WaitOpen, delay);
             break;
         case Step::WaitOpen:
-            if (m_settings.autoBeltDetection) {
-                const BeltView v = ReadBelt(true);
-                m_scanStampBefore = v.stamp;
-                GoTo(Step::Locate, 0);
-            } else {
-                GoTo(Step::Move, 0);
-            }
+            if (m_settings.autoBeltDetection) BeginLocate(now);
+            else GoTo(Step::Move, 0);
             break;
         case Step::Locate: {
-            const BeltView v = ReadBelt(false);
-            const bool fresh = m_scanStampBefore == 0 || v.stamp == 0 || v.stamp != m_scanStampBefore;
-            if (!fresh && Elapsed(m_stepStarted, now) < kScanTimeoutMs) return;
-            const BeltTarget target = ChooseBeltTarget(v.known, v.visible, m_settings.haveManualPoint);
-            if (target == BeltTarget::Detected) {
-                if (!v.equipped) {
-                    Stop(LocText{ I18n::Key("status_no_belt_equipped") }, true);
+            const BeltView v = ReadBelt();
+            const ScanAnswer answer = m_scan.Observe(v.supported, v.known, v.stamp, nowMs, kScanTimeoutMs);
+            switch (ChooseBeltTarget(answer, v.known, v.visible, m_scan.Over(nowMs, kScanTimeoutMs),
+                                     m_settings.haveManualPoint)) {
+                case BeltTarget::Wait:
+                    RepeatScan(BeltInventoryId(), now);
                     return;
-                }
-                if (!ToScreen(v.x, v.y, m_target)) {
-                    Stop(LocText{ I18n::Key("status_belt_not_converted") }, true);
-                    return;
-                }
-                if (v.item.empty())
-                    m_lastBelt = LocText{ I18n::Key("diag_belt_found_at"),
+                case BeltTarget::Detected:
+                    if (!AimAtBelt(v)) return;
+                    break;
+                case BeltTarget::ManualPoint: {
+                    // No answer from the game at all: the picked position is the only guide.
+                    const std::optional<POINT> p = ManualPointScreen();
+                    if (!p) {
+                        Stop(LocText{ I18n::Key("status_belt_not_converted") }, true);
+                        return;
+                    }
+                    m_target = *p;
+                    m_lastBelt = LocText{ I18n::Key("diag_belt_manual_at"),
                                           { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) } } };
-                else
-                    m_lastBelt = LocText{ I18n::Key("diag_belt_found_at_item"),
-                                          { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) },
-                                            { "item", v.item } } };
-            } else if (target == BeltTarget::StopInventoryClosed) {
-                // The game answered and shows no belt slot: the inventory is not
-                // open. A manual position here would click into the game world.
-                Stop(LocText{ m_settings.haveManualPoint ? I18n::Key("status_inventory_not_open_picked")
-                                                         : I18n::Key("status_inventory_not_open") },
-                     true);
-                return;
-            } else if (const std::optional<POINT> p = target == BeltTarget::ManualPoint ? ManualPointScreen()
-                                                                                         : std::nullopt) {
-                // No answer from the game at all: the picked position is the only guide.
-                m_target = *p;
-                m_lastBelt = LocText{ I18n::Key("diag_belt_manual_at"),
-                                      { { "x", Num("%ld", m_target.x) }, { "y", Num("%ld", m_target.y) } } };
-            } else {
-                Stop(LocText{ I18n::Key("status_inventory_not_open") }, true);
-                return;
+                    break;
+                }
+                case BeltTarget::StopInventoryClosed:
+                    // The game answered and shows no belt slot: the inventory is not
+                    // open. A manual position here would click into the game world.
+                    Stop(LocText{ m_settings.haveManualPoint ? I18n::Key("status_inventory_not_open_picked")
+                                                             : I18n::Key("status_inventory_not_open") },
+                         true);
+                    return;
+                case BeltTarget::StopNoAnswer:
+                    Stop(LocText{ I18n::Key("status_no_belt_information") }, true);
+                    return;
             }
             GoTo(Step::Move, 0);
             break;
@@ -619,21 +714,24 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
             GoTo(Step::TakeOffDown, delay);  // hover first, then click
             break;
         case Step::TakeOffDown:
-            Input::LeftDown(m_target.x, m_target.y);
+            m_guard.PressLeft(m_target.x, m_target.y);
             m_tookOff = true;
+            m_lastClickAt = now;
             GoTo(Step::TakeOffUp, kHoldMs);
             break;
         case Step::TakeOffUp:
-            Input::LeftUp(m_target.x, m_target.y);
+            m_guard.ReleaseLeft(m_target.x, m_target.y);
             GoTo(Step::WaitBetween, delay);
             break;
         case Step::WaitBetween:
         case Step::PutOnDown:
-            Input::LeftDown(m_target.x, m_target.y);
+            m_guard.PressLeft(m_target.x, m_target.y);
+            m_lastClickAt = now;
+            m_cursorLooks = 0;
             GoTo(Step::PutOnUp, kHoldMs);
             break;
         case Step::PutOnUp:
-            Input::LeftUp(m_target.x, m_target.y);
+            m_guard.ReleaseLeft(m_target.x, m_target.y);
             if (m_settings.autoBeltDetection) {
                 GoTo(Step::Verify, delay);
             } else {
@@ -642,54 +740,80 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
             }
             break;
         case Step::Verify: {
+            const BeltView v = ReadBelt();
             // Ask for a scan only now, after the delay, so it shows the slot as
             // the game has it after the click (not the moment of the click).
-            if (!m_verifyScanRequested) {
-                ctx()->Inventory.Scan(kCursorInventoryId);
-                m_scanStampBefore = ReadBelt(true).stamp;
-                m_verifyScanRequested = true;
-                m_stepStarted = now;
+            if (!m_scan.Active()) {
+                BeginScan(BeltInventoryId(), v.stamp, now);
                 return;
             }
-            const BeltView v = ReadBelt(false);
-            const bool fresh = v.stamp == 0 || v.stamp != m_scanStampBefore;
-            if (!fresh && Elapsed(m_stepStarted, now) < kScanTimeoutMs) return;
-            if (v.known && v.visible && !v.equipped) {
-                // The belt is not back in its slot. Click again only while it is
-                // on the cursor; otherwise wait for one more scan (server lag).
-                const PluginSDK::InventorySnapshot cur = ctx()->Inventory.ReadSnapshot(kCursorInventoryId);
-                const bool onCursor = cur.Supported && cur.Ready && !cur.Value.Items.empty();
-                if (onCursor && m_putOnRetries < 2) {
-                    ++m_putOnRetries;
-                    GoTo(Step::PutOnDown, 0);
-                    return;
+            const ScanAnswer answer = m_scan.Observe(v.supported, v.known, v.stamp, nowMs, kScanTimeoutMs);
+            switch (DecideAfterClicks(answer, v.known, v.visible, v.equipped, Elapsed(m_lastClickAt, now), m_clicksAgain,
+                                      m_cursorLooks)) {
+                case AfterClicks::Wait:
+                    RepeatScan(BeltInventoryId(), now);
+                    break;
+                case AfterClicks::Done:
+                    m_tookOff = false;
+                    m_beltNotChecked = false;   // checked after all (a stall while closing leads back here)
+                    // Close only what this sequence opened, and only if it is still open
+                    // (pressing the key on a closed inventory would open it again).
+                    GoTo(m_openedInventory && v.visible ? Step::CloseDown : Step::WaitClose, 0);
+                    break;
+                case AfterClicks::LookAgain:
+                    GoTo(Step::Verify, std::max(delay, kLookAgainMs));
+                    break;
+                case AfterClicks::ReadCursor: {
+                    // The cursor alone: the host keeps one scan request, so asking for the
+                    // belt in the same frame would leave the cursor unread.
+                    ++m_cursorLooks;
+                    GoTo(Step::VerifyCursor, 0);
+                    BeginScan(kCursorInventoryId, ctx()->Inventory.ReadSnapshot(kCursorInventoryId).ScanStamp, now);
+                    break;
                 }
-                if (m_putOnRetries < 3) {
-                    ++m_putOnRetries;
-                    GoTo(Step::Verify, std::max(delay, 200));  // look once more after a pause
-                    return;
-                }
-                // Leave the inventory open so the player sees where the belt is.
-                m_step = Step::WaitClose;  // so Stop() does not press anything
-                Stop(LocText{ I18n::Key("status_belt_not_back") }, true);
-                return;
+                case AfterClicks::GiveUp:
+                    // Leave the inventory open so the player sees where the belt is.
+                    Stop(LocText{ I18n::Key("status_belt_not_back") }, true);
+                    break;
+                case AfterClicks::NotChecked:
+                    m_beltNotChecked = true;
+                    GoTo(m_openedInventory ? Step::CloseDown : Step::WaitClose, 0);
+                    break;
             }
-            m_tookOff = false;
-            // Close only what this sequence opened, and only if it is still open
-            // (pressing the key on a closed inventory would open it again).
-            GoTo((m_openedInventory && (!v.known || v.visible)) ? Step::CloseDown : Step::WaitClose, 0);
+            break;
+        }
+        case Step::VerifyCursor: {
+            const PluginSDK::InventorySnapshot cur = ctx()->Inventory.ReadSnapshot(kCursorInventoryId);
+            const ScanAnswer answer = m_scan.Observe(cur.Supported, cur.Ready, cur.ScanStamp, nowMs, kScanTimeoutMs);
+            switch (DecideCursor(answer, cur.Ready && !cur.Value.Items.empty())) {
+                case CursorAction::Wait:
+                    RepeatScan(kCursorInventoryId, now);
+                    break;
+                case CursorAction::ClickAgain:
+                    ++m_clicksAgain;
+                    Input::MoveMouse(m_target.x, m_target.y);
+                    GoTo(Step::PutOnDown, delay);  // hover first, then click
+                    break;
+                case CursorAction::LookAtBelt:
+                    GoTo(Step::Verify, std::max(delay, kLookAgainMs));
+                    break;
+            }
             break;
         }
         case Step::CloseDown:
-            Input::KeyDown(m_settings.inventoryKey);
+            m_guard.PressKey(m_settings.inventoryKey);
             GoTo(Step::CloseUp, kHoldMs);
             break;
         case Step::CloseUp:
-            Input::KeyUp(m_settings.inventoryKey);
+            m_guard.ReleaseKey();
             GoTo(Step::WaitClose, delay);
             break;
-        case Step::WaitClose:
-            Stop(LocText{ I18n::Key("status_belt_toggled") }, false);  // also puts the cursor back
+        case Step::WaitClose:   // Stop also puts the cursor back
+            if (m_beltNotChecked) {
+                Stop(LocText{ I18n::Key("status_belt_not_checked") }, true);
+                break;
+            }
+            Stop(LocText{ I18n::Key("status_belt_toggled") }, false);
             ctx()->Log.Info("[BeltToggle] Belt toggled");
             break;
         case Step::Idle:
@@ -697,18 +821,15 @@ void BeltTogglePlugin::Tick(Clock::time_point now) {
     }
 }
 
-// ---- manual test, countdowns ----------------------------------------------
-
-void BeltTogglePlugin::HandleTestHotkey(Clock::time_point /*now*/) {
+void BeltTogglePlugin::HandleTestHotkey(Clock::time_point now) {
     if (!m_settings.testHotkeyEnabled) {
-        m_testKeyWasDown = false;
+        m_testKey.Reset();
         return;
     }
     const bool down = (GetAsyncKeyState(m_settings.testHotkey) & 0x8000) != 0;
-    if (down && !m_testKeyWasDown && m_step == Step::Idle && ctx()->Game.IsInGame() &&
-        ctx()->Game.IsForeground() && !ctx()->Game.IsMenuVisible())
+    if (m_testKey.Update(down, ToMs(now)) && ctx()->Game.IsInGame() && ctx()->Game.IsForeground() &&
+        !ctx()->Game.IsMenuVisible())
         TryStart(I18n::Key("start_reason_test_key"));
-    m_testKeyWasDown = down;
 }
 
 void BeltTogglePlugin::HandleCountdowns(Clock::time_point now) {
@@ -762,8 +883,6 @@ void BeltTogglePlugin::DumpPlayerBuffs() {
     m_statusWarning = false;
 }
 
-// ---- overlay -----------------------------------------------------------------
-
 void BeltTogglePlugin::DrawOnScreenMessage(Clock::time_point now) {
     if (!m_settings.showOnScreen) return;
     std::string text;
@@ -812,8 +931,11 @@ void BeltTogglePlugin::DrawUI() {
     RetryBlockedLoad();
     const Clock::time_point now = Clock::now();
     HandleCountdowns(now);
-    Tick(now);
+    // Without the frame event (refused, or dropped by the host after a fault) the sequence
+    // still comes to its end from here.
+    if (m_step != Step::Idle && (!m_frameToken.Valid() || m_guard.Expired())) Tick(now);
     if (m_step == Step::Idle) {
+        UnsubscribeFrames();
         HandleTestHotkey(now);
         if (m_step == Step::Idle) RunTriggers(now);
     }
